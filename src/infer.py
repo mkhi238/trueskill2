@@ -8,15 +8,6 @@ from data import validate_matches
 from model import trueskill2_model
 
 
-PRNG_KEY = 23 #int seed; simulate_matches turns it into a key
-
-MATCHES = 25 #small for now: the Python loops in model.py make NUTS compile time blow up with more matches
-PLAYERS = 20
-TEAM_SIZE = 4
-MATCH_LENGTH = 1.0 #L, same for every match for now
-
-#we assume time between matches follows an expoenential distribution with parameter lambda
-lam = 2.0 #arrival rate (E[X] = 1/lam)
 
 class InferTrueSkill2():
   #settings for the fake data; simulate_matches fills self.matches and self.truth
