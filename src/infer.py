@@ -8,7 +8,7 @@ from data import validate_matches
 from model import trueskill2_model
 
 
-PRNG_KEY = jax.random.key(23)
+PRNG_KEY = 23 #int seed; simulate_matches turns it into a key
 
 MATCHES = 25 #small for now: the Python loops in model.py make NUTS compile time blow up with more matches
 PLAYERS = 20
@@ -37,7 +37,7 @@ class InferTrueSkill2():
     n = 0
     matches = []
 
-    with handlers.seed(rng_seed=self.seed):
+    with handlers.seed(rng_seed=jax.random.key(self.seed)):
       while n < self.n_matches:
         #Exponential dist in NumPyro takes in the arrival rate
         time_between_matches = Exponential(self.lam)
@@ -95,8 +95,6 @@ class InferTrueSkill2():
     self.truth = truth
     return self.matches, self.truth
   
-  #New PRNG key (Jax Rule)
-
   #fits trueskill2_model to self.matches with NUTS; 2+ chains so r_hat is meaningful; sequential = no multi-device setup needed on CPU
   def run_nuts(self, num_warmup = 500, step_size = 1.25, num_samples = 500, num_chains = 2, adapt_step_size = True, seed = 0):
     self.mcmc = MCMC(NUTS(trueskill2_model, 
