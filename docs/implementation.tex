@@ -1,0 +1,748 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{framed}
+\usepackage{enumitem}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{codebg}{RGB}{248,248,248}
+\definecolor{codekw}{RGB}{0,0,160}
+\definecolor{codecm}{RGB}{0,120,0}
+\definecolor{codestr}{RGB}{160,32,32}
+\definecolor{codenum}{RGB}{130,130,130}
+\definecolor{plannedbg}{RGB}{255,246,225}
+
+\lstdefinestyle{py}{
+  language=Python,
+  backgroundcolor=\color{codebg},
+  basicstyle=\ttfamily\footnotesize,
+  keywordstyle=\color{codekw}\bfseries,
+  commentstyle=\color{codecm},
+  stringstyle=\color{codestr},
+  numbers=left,
+  numberstyle=\tiny\color{codenum},
+  numbersep=6pt,
+  breaklines=true,
+  breakatwhitespace=false,
+  postbreak=\mbox{\textcolor{codenum}{$\hookrightarrow$}\space},
+  showstringspaces=false,
+  columns=fullflexible,
+  keepspaces=true,
+  frame=single,
+  rulecolor=\color{codenum},
+  upquote=true,
+  literate={∝}{{$\propto$}}1
+}
+\lstset{style=py}
+
+\DeclareRobustCommand{\code}[1]{\texttt{\detokenize{#1}}}
+\pdfstringdefDisableCommands{\def\code#1{#1}}
+\newcommand{\impl}{\textbf{[Implemented]}}
+\newcommand{\planned}{\textbf{[Planned / not yet implemented]}}
+
+\newenvironment{plannedbox}%
+  {\def\FrameCommand{\fboxsep=8pt\colorbox{plannedbg}}\MakeFramed{\advance\hsize-\width\FrameRestore}}%
+  {\endMakeFramed}
+
+\title{Bayesian TrueSkill2 in NumPyro\\[4pt]\large Implementation Documentation}
+\author{Repository: \code{trueskill2} \quad Source: \code{src/model.py}}
+\date{Documents the working-tree state of \code{src/model.py} (uncommitted changes on top of commit \code{52bcca9})}
+
+\setlength{\emergencystretch}{3em}
+\tolerance=2000
+\begin{document}
+\maketitle
+\tableofcontents
+
+%======================================================================
+\section{Overview and status}
+
+This repository implements a Bayesian version of TrueSkill2
+(Minka, Cleven \& Zaykov, 2018) as a NumPyro probabilistic program.
+The target posterior is
+\[
+  p(s,\theta \mid r, c) \;\propto\; p(\theta)\, p(s\mid\theta)
+  \prod_g \int p(r_g \mid p_g, c_g, \theta)\, p(p_g \mid s, c_g, \theta)\, dp_g ,
+\]
+where $s$ are player skills over time, $\theta$ the global model parameters,
+$p_g$ the latent per-player performances in match $g$, $c_g$ the match context
+(teams, squad sizes, time played, match length) and $r_g$ the observed results
+(outcome, kills, deaths, quits). The integral over $p_g$ is not computed in
+closed form: the performances are sampled as latent variables and marginalised
+by MCMC (comment at line 283 of \code{model.py}).
+
+\paragraph{Status at a glance.}
+\begin{center}
+\begin{tabular}{@{}ll@{}}
+\toprule
+Component & Status \\
+\midrule
+Parameter priors $p(\theta)$ (\code{theta}, \code{P_theta}) & \impl\\
+Skill prior and dynamics $p(s\mid\theta)$ (\code{P_s}) & \impl\\
+Performance model $p(p_g\mid s,c_g,\theta)$ (\code{P_p_g}) & \impl\\
+Outcome likelihood (soft draw margin, \code{P_O_g}) & \impl\\
+Kills / deaths censored-Normal likelihood & \impl\\
+Quit likelihood (\code{P_quits_i}) & \impl\\
+Full model function \code{trueskill2_model} & \impl\\
+NUTS / MCMC inference driver, \code{__main__}, data loading & \planned\\
+Vectorisation (plates), tests, posterior summaries & \planned\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent\textbf{Important:} everything marked \impl{} exists only as
+\emph{uncommitted} changes in the working tree (\code{git diff --stat}:
+\code{src/model.py | 223 +++--}). The single commit \code{52bcca9}
+(``first commit'') contains an 80-line earlier version of \code{model.py}.
+The file is still in progress and nothing in the repository exercises it
+(no tests, no script, no \code{if __name__ == "__main__":} block).
+
+%======================================================================
+\section{Repository structure}
+
+\begin{center}
+\begin{tabular}{@{}p{0.38\textwidth}p{0.55\textwidth}@{}}
+\toprule
+Path & Contents \\
+\midrule
+\code{src/model.py} & The only source file: priors, skill dynamics, likelihoods and the NumPyro model function (289 lines).\\
+\code{src/.vscode/settings.json} & Editor setting \code{"python-envs.defaultEnvManager":} \code{"ms-python.python:system"} (see Section~\ref{sec:issues}).\\
+\code{.gitignore} & Ignores \code{__pycache__/} and \code{*.pyc}. Currently untracked by git.\\
+\code{src/__pycache__/}\newline\code{model.cpython-314.pyc} & Byte-code cache (ignored), showing the module was imported with CPython 3.14.\\
+\code{.venv/} & Local virtual environment (Python 3.14.4), see Section~\ref{sec:deps}.\\
+\code{docs/} & This documentation.\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+There is no \code{requirements.txt}, \code{pyproject.toml}, data directory,
+test suite or README in the repository.
+
+%======================================================================
+\section{Dependencies}\label{sec:deps}
+
+Versions as installed in \code{.venv} (\code{.venv/bin/pip list}), Python 3.14.4:
+
+\begin{center}
+\begin{tabular}{@{}ll|ll@{}}
+\toprule
+Package & Version & Package & Version\\
+\midrule
+\code{jax} & 0.12.1 & \code{numpy} & 2.5.5\\
+\code{jaxlib} & 0.12.1 & \code{scipy} & 1.18.1\\
+\code{numpyro} & 0.22.0 & \code{opt_einsum} & 3.4.0\\
+\code{ml_dtypes} & 0.7.0 & \code{multipledispatch} & 1.0.0\\
+\code{tqdm} & 4.70.1 & \code{pip} & 25.1.1\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Only \code{jax}, \code{jax.numpy}, \code{numpyro}, \code{numpyro.distributions}
+and \code{AffineTransform} (from \code{numpyro.distributions.transforms}) are imported
+directly; the rest are transitive dependencies. The installed \code{jaxlib}
+is the CPU build (JAX prints a warning that a CUDA-enabled \code{jaxlib} is
+not installed).
+
+%======================================================================
+\section{How to run}
+
+There is currently no entry point: \code{model.py} only defines objects and
+functions, and has no \code{__main__} block. To use it interactively:
+
+\begin{lstlisting}[language=bash,numbers=none]
+cd trueskill2
+source .venv/bin/activate
+cd src
+python -c "import model"     # defines priors and the model; runs nothing
+\end{lstlisting}
+
+Inference must be launched by the caller (see the \emph{sketch} in
+Section~\ref{sec:planned}).
+
+%======================================================================
+\section{Module walkthrough}
+
+All line numbers refer to the current working-tree \code{src/model.py}.
+Code excerpts are copied verbatim.
+
+\subsection{Imports (lines 1--6)}
+\begin{lstlisting}[firstnumber=1]
+import jax
+import jax.numpy as jnp
+import numpyro
+import numpyro.distributions as dist
+from numpyro.distributions.transforms import AffineTransform
+from numpyro.infer import MCMC, NUTS, MixedHMC, HMCGibbs
+\end{lstlisting}
+\code{MCMC}, \code{NUTS}, \code{MixedHMC} and \code{HMCGibbs} are imported
+but not used anywhere in the file yet.
+
+\subsection{\code{NegHalfNormal(hn_scale)} (lines 9--11)}
+\begin{lstlisting}[firstnumber=9]
+def NegHalfNormal(hn_scale):
+  #-X with X ~ HalfNormal(scale), support (-inf, 0]
+  return dist.TransformedDistribution(dist.HalfNormal(hn_scale), AffineTransform(0.0, scale = -1.0))
+\end{lstlisting}
+\begin{description}[leftmargin=2em,style=nextline]
+\item[Purpose] Distribution of $-X$ with $X\sim\mathrm{HalfNormal}(\text{scale})$, support $(-\infty,0]$. Used for parameters constrained to be non-positive.
+\item[Args] \code{hn_scale}: scale of the underlying HalfNormal.
+\item[Returns] A \code{dist.TransformedDistribution}. No sample sites.
+\end{description}
+
+\subsection{Fixed constants, sizes and hyperparameters (lines 14--35)}
+\begin{lstlisting}[firstnumber=14]
+#Fixed, no prior (for identifiability)
+beta = 1.0                              #performance noise std
+m0 = 1.0                                #initial skill mean
+v0 = 1.0                                #initial skill variance
+#squadOffset_1 = 0 (fixed, prepended in the model)
+
+#Sizes
+SQUAD_MAX = 4                           #largest squad size k
+EXP_CAP = 200                           #experience capped at 200 matches
+
+#Hyperparameters
+sigma_sq = 1                            #squadOffset_k prior std
+miu_exp, sigma_exp = 0.0, 0.1           #experienceOffset prior
+scale_w = 1.0                           #kill/death weight priors
+scale_v_kd = 1.0                        #kills/deaths variance priors
+scale_m_q = 1.0                         #ragequit threshold prior
+scale_v_q = 1.0                         #ragequit threshold noise prior
+a_u, b_u = 1.0, 19.0                    #p_u pseudocounts (a = unrelated quits, b = non unrelated quits); prob of quitting due to disconnects
+a_r, b_r = 1.0, 1.0                     #p_r pseudocounts (a = perf-related quit, b = not perf-related quitter); prob of quitting due to ragequitting AND underperforming
+scale_gamma = 0.1                       #skill drift per match std prior
+scale_tau = 0.05                        #skill drift per unit time std prior
+scale_eps = 0.5                         #draw margin prior
+\end{lstlisting}
+\begin{itemize}
+\item \code{beta}, \code{m0}, \code{v0} are fixed (no prior) for identifiability.
+  \code{m0 = 1.0} and \code{v0 = 1.0} are placeholders. Note that \code{v0} is a
+  \emph{variance} and \code{beta} a \emph{standard deviation} by their comments.
+\item $\mathrm{squadOffset}_1 = 0$ is not a variable; it is prepended inside \code{P_p_i}.
+\item \code{SQUAD_MAX = 4}: squad sizes $1,\dots,4$, so 3 free squad offsets.
+\item \code{EXP_CAP = 200}: experience offsets for $n = 0,\dots,200$ (201 entries).
+\end{itemize}
+
+\subsection{Prior dictionary \code{theta} (lines 37--69)}
+\begin{lstlisting}[firstnumber=37]
+#theta (priors) in parameterized form
+theta = {
+  #Performance boost for squad size k >= 2
+  "squadOffset" : dist.Normal(0.0, sigma_sq).expand([SQUAD_MAX - 1]),
+  #Skill shift by matches played (0..200)
+  "experienceOffset" : dist.Normal(miu_exp, sigma_exp).expand([EXP_CAP + 1]),
+  #Own performance -> kills (positive)
+  "w_p_k" : dist.HalfNormal(scale_w),
+  #Opponents' performance -> kills (negative)
+  "w_o_k" : NegHalfNormal(scale_w),
+  #Own performance -> deaths (negative)
+  "w_p_d" : NegHalfNormal(scale_w),
+  #Opponents' performance -> deaths (positive)
+  "w_o_d" : dist.HalfNormal(scale_w),
+  #Kills variance
+  "v_k" : dist.HalfNormal(scale_v_kd),
+  #Deaths variance
+  "v_d" : dist.HalfNormal(scale_v_kd),
+  #Ragequit threshold (<= 0)
+  "m_q" : NegHalfNormal(scale_m_q),
+  #Ragequit threshold noise
+  "v_q" : dist.HalfNormal(scale_v_q),
+  #Probability of an unrelated quit (disconnect)
+  "p_u" : dist.Beta(a_u, b_u),
+  #Probability a quit is performance-related
+  "p_r" : dist.Beta(a_r, b_r),
+  #Skill drift per match (std)
+  "gamma" : dist.HalfNormal(scale_gamma),
+  #Skill drift per unit time (std)
+  "tau" : dist.HalfNormal(scale_tau),
+  #Draw margin
+  "eps" : dist.HalfNormal(scale_eps),
+}
+\end{lstlisting}
+A module-level \code{dict} mapping site names to NumPyro distribution
+objects. Its keys become the sample-site names in \code{P_theta}. Shapes:
+\code{squadOffset} is $(3,)$ (\code{SQUAD_MAX - 1}), \code{experienceOffset}
+is $(201,)$ (\code{EXP_CAP + 1}); all others are scalars.
+
+\subsection{Model docstring (lines 71--107)}
+A module-level string literal written by the author documenting the full
+model in pseudo-code (posterior factorisation, skill dynamics, kills/deaths/quits
+likelihoods, performance model, team performance and the deterministic outcome
+indicator with draw margin $\varepsilon$). Its last line introduces the
+soft-indicator approximation $P(A\text{ wins}\mid p_g)=\Phi((d-\varepsilon)/\sigma_\text{soft})$
+used by \code{P_O_g}. It is not executable code.
+
+\subsection{Skill prior and transition (lines 110--117)}
+\begin{lstlisting}[firstnumber=110]
+#Initial skill: s_i^{t0} ~ N(m0, v0)
+skill_init = dist.Normal(m0, jnp.sqrt(v0))
+
+#Skill at later match: s_i^t ~ N(skill_init^{t-1} + experienceOffset_n, gamma^2 + tau^2 * dt)
+def skill_next(s_prev, n, time_diff, **theta):
+  mean = s_prev + theta["experienceOffset"][jnp.minimum(n, EXP_CAP)]
+  var = jnp.sqrt(jnp.square(theta["gamma"]) + jnp.square(theta["tau"]) * time_diff)
+  return dist.Normal(mean, var)
+\end{lstlisting}
+\begin{description}[leftmargin=2em,style=nextline]
+\item[\code{skill_init}] Module-level distribution $\mathcal N(m_0, v_0)$, passed to NumPyro as \code{Normal(m0, sqrt(v0))} (std; correct).
+\item[\code{skill_next(s_prev, n, time_diff, **theta)}] Returns the transition distribution
+  $\mathcal N\!\big(s^{t-1}_i + \mathrm{experienceOffset}_{\min(n,200)},\ \gamma^2+\tau^2\Delta t\big)$.
+  The standard deviation $\sqrt{\gamma^2+\tau^2\Delta t}$ is passed (correct), although the
+  local variable is named \code{var}. \code{**theta} receives the sampled parameter dict
+  (it shadows the module-level \code{theta} inside the function). No sample sites.
+\end{description}
+
+\subsection{\code{SIGMA_SOFT} (line 121)}
+\begin{lstlisting}[firstnumber=121]
+SIGMA_SOFT = 0.1                        #small fixed sigma_soft for the soft indicator function (docstring, last line)
+\end{lstlisting}
+Fixed width $\sigma_\text{soft}=0.1$ of the probit used to soften the outcome indicator.
+
+\subsection{Data format (lines 124--141)}\label{sec:data}
+\begin{lstlisting}[firstnumber=124]
+'''
+Data format: matches = list of dicts, SORTED by match time:
+  {
+    "time"    : float,   time the match was played (time_diff = time - player's previous match time)
+    "L"       : float,   match length
+    "outcome" : int,     0 = team A wins, 1 = team B wins, 2 = draw
+    "players" : list of dicts, one per player in the match:
+      {
+        "player"     : int,    player id
+        "team"       : int,    0 = team A, 1 = team B
+        "squad_size" : int,    1..SQUAD_MAX
+        "timeplayed" : float,  time the player was in the match (> 0)
+        "kills"      : float,
+        "deaths"     : float,
+        "quits"      : int,    1 if the player quit, else 0
+      }
+  }
+'''
+\end{lstlisting}
+The data shape is defined only by this docstring and by how the functions
+index it: \code{matches} is a Python \code{list} (not an array) of match dicts,
+sorted by time; each has a list of player dicts. Consequently there are no
+fixed array shapes: the number of matches $G$ and players per match are
+arbitrary, and per-player values are Python scalars. The fields
+\code{"kills"}, \code{"deaths"}, \code{"quits"} and \code{"outcome"} are
+used as observations; \code{"time"}, \code{"L"}, \code{"team"},
+\code{"squad_size"}, \code{"timeplayed"} and \code{"player"} as context $c_g$.
+No loader or example data exist in the repository.
+
+\subsection{\code{P_theta()} (lines 144--149)}
+\begin{lstlisting}[firstnumber=144]
+#P(theta) = prod P(theta_k): samples every parameter in the theta prior dict; output is a dict {name: sampled value}
+def P_theta():
+  params = {}
+  for name, prior in theta.items():
+    params[name] = numpyro.sample(name, prior)
+  return params
+\end{lstlisting}
+\textbf{Returns} \code{params}: dict {name: sampled value}.
+\textbf{Sample sites}: one per key of \code{theta}:
+\code{squadOffset}, \code{experienceOffset}, \code{w_p_k}, \code{w_o_k},
+\code{w_p_d}, \code{w_o_d}, \code{v_k}, \code{v_d}, \code{m_q}, \code{v_q},
+\code{p_u}, \code{p_r}, \code{gamma}, \code{tau}, \code{eps}.
+
+\subsection{\code{P_skill_init(i)} and \code{P_skill_next(...)} (lines 152--159)}
+\begin{lstlisting}[firstnumber=152]
+#P(skill_init): samples player i's skill at their first match from skill_init; output is s_i (scalar)
+def P_skill_init(i):
+  return numpyro.sample(f"s_{i}_0", skill_init)
+
+
+#P(skill_next|skill_prev): samples player i's skill at their k-th match (k >= 1) from skill_next(skill_prev, n, time_diff); output is s_i (scalar)
+def P_skill_next(i, k, skill_prev, n, time_diff, params):
+  return numpyro.sample(f"s_{i}_{k}", skill_next(skill_prev, n, time_diff, **params))
+\end{lstlisting}
+\begin{itemize}
+\item \code{P_skill_init(i)}: \code{i} player id; samples site \code{s_{i}_0} from \code{skill_init}; returns scalar $s_i$.
+\item \code{P_skill_next(i, k, skill_prev, n, time_diff, params)}: samples site
+  \code{s_{i}_{k}} from \code{skill_next(...)}; returns scalar $s_i$.
+  The call in \code{P_s} passes the same value for \code{k} and \code{n}.
+\end{itemize}
+
+\subsection{\code{P_s(matches, params)} (lines 162--180)}
+\begin{lstlisting}[firstnumber=162]
+#P(s|theta) = prod P(skill_init) * prod P(skill_next|skill_prev): goes through the matches in time order and samples each player's skill,
+#with P_skill_init on their first match and P_skill_next (skill_prev = their previously sampled skill) after that;
+#output is s, a list over matches of {player id: s_i}
+def P_s(matches, params):
+  skill_prev, n, last_time = {}, {}, {}
+  s = []
+  for match in matches:
+    s_g = {}
+    for player in match["players"]:
+      i = player["player"]
+      if i not in skill_prev:
+        n[i] = 0
+        s_i = P_skill_init(i)
+      else:
+        n[i] += 1                                                                     #n = matches played before this one
+        s_i = P_skill_next(i, n[i], skill_prev[i], n[i], match["time"] - last_time[i], params)
+      skill_prev[i], last_time[i], s_g[i] = s_i, match["time"], s_i
+    s.append(s_g)
+  return s
+\end{lstlisting}
+Iterates through matches in order. On a player's first appearance it samples
+$s_i^{t_0}$; afterwards it increments the counter $n_i$ (matches played before
+this one) and samples $s_i^t$ conditioned on the previously sampled skill, with
+$\Delta t$ = current match \code{time} $-$ the player's previous match time.
+\textbf{Returns} \code{s}: list over matches of {player id: $s_i$}.
+\textbf{Sample sites}: \code{s_{i}_{k}} for player $i$ and its $k$-th match ($k=0,1,\dots$).
+
+\subsection{\code{P_p_i(g, i, s_i, squad_size, params)} (lines 183--186)}
+\begin{lstlisting}[firstnumber=183]
+#P(p_i|s, c_g, theta): samples player i's performance in match g, p_i ~ Normal(s_i + squadOffset, jnp.square(beta)); output is p_i (scalar)
+def P_p_i(g, i, s_i, squad_size, params):
+  squadOffset = jnp.concatenate([jnp.zeros(1), params["squadOffset"]])                #squadOffset_1 = 0 prepended
+  return numpyro.sample(f"p_{g}_{i}", dist.Normal(s_i + squadOffset[squad_size - 1], jnp.square(beta)))
+\end{lstlisting}
+Prepends $\mathrm{squadOffset}_1=0$ to the 3 sampled offsets (giving a length-4
+vector indexed by \code{squad_size - 1}) and samples
+$p_i\sim\mathcal N(s_i+\mathrm{squadOffset}_{k}, \beta^2)$.
+\textbf{Sample site}: \code{p_{g}_{i}}. \textbf{Returns} scalar $p_i$.
+The scale argument is \code{jnp.square(beta)}, i.e.\ a variance passed where
+NumPyro expects a standard deviation; see Issue~\ref{iss:beta}.
+
+\subsection{\code{P_p_g(g, match, s_g, params)} (lines 189--195)}
+\begin{lstlisting}[firstnumber=189]
+#P(p_g|s, c_g, theta) = prod_i P(p_i|s, c_g, theta): samples the performance of every player in match g; output is p_g, {player id: p_i}
+def P_p_g(g, match, s_g, params):
+  p_g = {}
+  for player in match["players"]:
+    i = player["player"]
+    p_g[i] = P_p_i(g, i, s_g[i], player["squad_size"], params)
+  return p_g
+\end{lstlisting}
+Calls \code{P_p_i} for every player in match $g$. \textbf{Returns} \code{p_g}: {player id: $p_i$}.
+
+\subsection{\code{p_opp_i(player, match, p_g)} (lines 198--206)}
+\begin{lstlisting}[firstnumber=198]
+#p_opp_i = sum(timeplayed_j * p_j) / sum(timeplayed_j), j not in player i's team; output is p_opp_i (scalar)
+def p_opp_i(player, match, p_g):
+  sum_tp_p = 0.0
+  sum_tp = 0.0
+  for opp in match["players"]:
+    if opp["team"] != player["team"]:
+      sum_tp_p = sum_tp_p + opp["timeplayed"] * p_g[opp["player"]]
+      sum_tp = sum_tp + opp["timeplayed"]
+  return sum_tp_p / sum_tp
+\end{lstlisting}
+Time-played-weighted mean performance of the opposing team,
+$p^{\text{opp}}_i = \sum_{j\notin\text{team}(i)} t_j p_j \big/ \sum_{j\notin\text{team}(i)} t_j$.
+Returns a scalar. No sample sites.
+
+\subsection{\code{TA_TB(match, p_g)} (lines 209--218)}
+\begin{lstlisting}[firstnumber=209]
+#TA = sum(timeplayed_i * p_i / L) over team A, TB = sum(timeplayed_j * p_j / L) over team B; output is (TA, TB)
+def TA_TB(match, p_g):
+  TA = 0.0
+  TB = 0.0
+  for player in match["players"]:
+    if player["team"] == 0:
+      TA = TA + player["timeplayed"] * p_g[player["player"]] / match["L"]
+    else:
+      TB = TB + player["timeplayed"] * p_g[player["player"]] / match["L"]
+  return TA, TB
+\end{lstlisting}
+Team performances $T_A=\sum_{i\in A} (t_i/L)\,p_i$ and $T_B=\sum_{j\in B}(t_j/L)\,p_j$
+(team 0 is A, any other team value is B). Returns \code{(TA, TB)}.
+
+\subsection{\code{P_O_g(g, match, p_g, params)} (lines 221--231)}
+\begin{lstlisting}[firstnumber=221]
+#P(O_g|p_g): soft version of the indicator (for NUTS), d = TA - TB; adds the likelihood of the observed outcome; output is (P_A, P_B, P_draw)
+#P(A wins) = Phi((d - eps)/sigma_soft), P(B wins) = Phi((-d - eps)/sigma_soft) (mirror of A), P(draw) = 1 - P(A wins) - P(B wins)
+def P_O_g(g, match, p_g, params):
+  TA, TB = TA_TB(match, p_g)
+  d = TA - TB
+  P_A = jax.scipy.stats.norm.cdf((d - params["eps"]) / SIGMA_SOFT)
+  P_B = jax.scipy.stats.norm.cdf((-d - params["eps"]) / SIGMA_SOFT)
+  P_draw = 1.0 - P_A - P_B
+  probs = jnp.clip(jnp.stack([P_A, P_B, P_draw]), 1e-12, 1.0)                         #clip so log(0) never happens
+  numpyro.sample(f"O_{g}", dist.Categorical(probs=probs / probs.sum()), obs=match["outcome"])
+  return P_A, P_B, P_draw
+\end{lstlisting}
+Soft version of the deterministic outcome with draw margin $\varepsilon$:
+with $d=T_A-T_B$,
+\[
+P(A)=\Phi\!\Big(\tfrac{d-\varepsilon}{\sigma_\text{soft}}\Big),\quad
+P(B)=\Phi\!\Big(\tfrac{-d-\varepsilon}{\sigma_\text{soft}}\Big),\quad
+P(\text{draw})=1-P(A)-P(B).
+\]
+Probabilities are clipped to $[10^{-12},1]$ and renormalised; the observed
+\code{match["outcome"]} (0 = A, 1 = B, 2 = draw, matching the stacking order)
+is scored by a \code{Categorical}. \textbf{Sample site}: \code{O_{g}} (observed).
+\textbf{Returns} \code{(P_A, P_B, P_draw)}. As $\sigma_\text{soft}\to 0$ this
+recovers the indicator $1_A$ if $d>\varepsilon$, $1_B$ if $d<-\varepsilon$, draw otherwise.
+
+\subsection{\code{censored_normal_logp(x, mu, std)} (lines 234--241)}
+\begin{lstlisting}[firstnumber=234]
+#Censored-at-0 Normal: log-likelihood of an observed count x under jnp.max(0, Normal(mu, std)); output is the log-likelihood (scalar)
+#max(0, X) moves all the probability of X <= 0 onto the single value 0, so:
+#  x > 0  -> log of the Normal density at x
+#  x == 0 -> log P(X <= 0) = log Phi((0 - mu)/std)
+def censored_normal_logp(x, mu, std):
+  if x > 0:
+    return dist.Normal(mu, std).log_prob(x)
+  return jax.scipy.stats.norm.logcdf((0.0 - mu) / std)
+\end{lstlisting}
+Log-likelihood of an observation $x$ under $\max(0, X)$, $X\sim\mathcal N(\mu,\text{std}^2)$:
+the Normal log-density for $x>0$, and $\log\Phi(-\mu/\text{std})$ for $x=0$.
+Uses a Python \code{if} on the observed value (see Issue~\ref{iss:pyif}).
+
+\subsection{\code{P_kills_i} and \code{P_deaths_i} (lines 244--261)}
+\begin{lstlisting}[firstnumber=244]
+#P(kills_i|p_g) ~ jnp.max(0, Normal((w_p_k*p_i + w_o_k*p_opp_i)*timeplayed_i, jnp.sqrt(v_k*timeplayed_i))); output is the log-likelihood (scalar)
+#NumPyro has no censored Normal distribution, so numpyro.factor adds the censored log-likelihood straight into the model's log density
+def P_kills_i(g, player, p_i, p_opp, params):
+  mu = (params["w_p_k"] * p_i + params["w_o_k"] * p_opp) * player["timeplayed"]
+  std = jnp.sqrt(params["v_k"] * player["timeplayed"])                                #sqrt because NumPyro wants std
+  logp = censored_normal_logp(player["kills"], mu, std)
+  numpyro.factor(f"kills_{g}_{player['player']}", logp)
+  return logp
+
+
+#P(deaths_i|p_g) ~ jnp.max(0, Normal((w_p_d*p_i + w_o_d*p_opp_i)*timeplayed_i, jnp.sqrt(v_d*timeplayed_i))); output is the log-likelihood (scalar)
+#Same censored Normal as kills, added with numpyro.factor
+def P_deaths_i(g, player, p_i, p_opp, params):
+  mu = (params["w_p_d"] * p_i + params["w_o_d"] * p_opp) * player["timeplayed"]
+  std = jnp.sqrt(params["v_d"] * player["timeplayed"])                                #sqrt because NumPyro wants std
+  logp = censored_normal_logp(player["deaths"], mu, std)
+  numpyro.factor(f"deaths_{g}_{player['player']}", logp)
+  return logp
+\end{lstlisting}
+Kills: $\mu=(w^k_p p_i + w^k_o p^{\text{opp}}_i)\,t_i$, std $=\sqrt{v_k t_i}$
+(variance $v_k t_i$; std correctly passed). Deaths analogous with $w^d_p, w^d_o, v_d$.
+The censored log-likelihood is added with \code{numpyro.factor}.
+\textbf{Sites}: \code{kills_{g}_{i}}, \code{deaths_{g}_{i}} (factor sites).
+\textbf{Returns} the scalar log-likelihood.
+
+\subsection{\code{P_quits_i(g, player, p_i, p_opp, params)} (lines 264--268)}
+\begin{lstlisting}[firstnumber=264]
+#P(quits_i|p_g) ~ Bernoulli(P(quits_i = 1|p_g)), P(quits_i = 1|p_g) = 1 - (1-p_u)*(1-p_r * Phi(-(p_i-p_opp_i - m_q)/jnp.sqrt(v_q))); output is P(quits_i = 1|p_g)
+def P_quits_i(g, player, p_i, p_opp, params):
+  P_quit = 1 - (1 - params["p_u"]) * (1 - params["p_r"] * jax.scipy.stats.norm.cdf(-(p_i - p_opp - params["m_q"]) / jnp.sqrt(params["v_q"])))
+  numpyro.sample(f"quits_{g}_{player['player']}", dist.Bernoulli(probs=P_quit), obs=player["quits"])
+  return P_quit
+\end{lstlisting}
+\[
+P(\text{quit}_i=1\mid p_g) = 1-(1-p_u)\Big(1-p_r\,\Phi\!\Big(-\tfrac{p_i-p^{\text{opp}}_i-m_q}{\sqrt{v_q}}\Big)\Big).
+\]
+$v_q$ is treated as a variance (its square root is the probit scale).
+\textbf{Sample site}: \code{quits_{g}_{i}} (observed Bernoulli).
+\textbf{Returns} $P(\text{quit}_i=1)$.
+
+\subsection{\code{P_r_g(g, match, p_g, params)} (lines 271--279)}
+\begin{lstlisting}[firstnumber=271]
+#P(r_g|p_g, c_g, theta) = P(O_g|p_g) * prod_i P(kills_i|p_g) * P(deaths_i|p_g) * P(quits_i|p_g): adds every result likelihood of match g; no output
+def P_r_g(g, match, p_g, params):
+  P_O_g(g, match, p_g, params)
+  for player in match["players"]:
+    p_i = p_g[player["player"]]
+    p_opp = p_opp_i(player, match, p_g)
+    P_kills_i(g, player, p_i, p_opp, params)
+    P_deaths_i(g, player, p_i, p_opp, params)
+    P_quits_i(g, player, p_i, p_opp, params)
+\end{lstlisting}
+Adds the outcome likelihood once per match, then the kills, deaths and quit
+likelihoods for every player. Returns nothing.
+
+\subsection{\code{trueskill2_model(matches)} (lines 282--289)}
+\begin{lstlisting}[firstnumber=282]
+#p(s, theta | r, c) ∝ P(theta) * P(s|theta) * prod_g integral(P(r_g|p_g, c_g, theta) * P(p_g|s, c_g, theta) dp_g)
+#The integral over p_g is done by sampling p_g as latent variables; NUTS averages over them. Run with NUTS(trueskill2_model) on `matches`.
+def trueskill2_model(matches):
+  params = P_theta()
+  s = P_s(matches, params)
+  for g, match in enumerate(matches):
+    p_g = P_p_g(g, match, s[g], params)
+    P_r_g(g, match, p_g, params)
+\end{lstlisting}
+The full NumPyro model: samples $\theta$, then all skills, then per match the
+performances and the result likelihoods. \textbf{Args}: \code{matches} in the
+format of Section~\ref{sec:data}. \textbf{Returns} nothing (\code{None}); all
+information is in the sample/factor sites.
+
+\paragraph{Sample sites of the full model (summary).}
+\begin{center}
+\small\begin{tabular}{@{}lll@{}}
+\toprule
+Site name & Kind & Count \\
+\midrule
+15 names from \code{theta} & latent & 1 each (vectors of 3 and 201 values)\\
+\code{s_{i}_{k}} & latent & one per (player, appearance)\\
+\code{p_{g}_{i}} & latent & one per (match, player)\\
+\code{O_{g}} & observed & one per match\\
+\code{kills_{g}_{i}}, \code{deaths_{g}_{i}} & factor & one per (match, player)\\
+\code{quits_{g}_{i}} & observed & one per (match, player)\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+%======================================================================
+\section{Math-to-code mapping}
+
+\begin{longtable}{@{}p{0.27\textwidth}p{0.40\textwidth}p{0.25\textwidth}@{}}
+\toprule
+Math & Code name / site & Line(s)\\
+\midrule
+\endhead
+$\beta=1$ (fixed perf.\ std) & \code{beta} & 15, used 186\\
+$m_0$ (fixed) & \code{m0} & 16, used 111\\
+$v_0$ (fixed variance) & \code{v0} & 17, used 111\\
+$\mathrm{squadOffset}_1=0$ & \code{jnp.zeros(1)} prepended & 185\\
+$\mathrm{squadOffset}_k\sim\mathcal N(0,\sigma_{sq}^2)$, $k\ge2$ & site \code{squadOffset}, \code{sigma_sq} & 25, 40\\
+$\mathrm{experienceOffset}_j\sim\mathcal N(\mu_\text{exp},\sigma_\text{exp}^2)$ & site \code{experienceOffset}, \code{miu_exp}, \code{sigma_exp} & 26, 42\\
+$w^k_p\sim\mathrm{HalfNormal}$ & site \code{w_p_k} & 44\\
+$w^k_o\sim -\mathrm{HalfNormal}$ & site \code{w_o_k} (\code{NegHalfNormal}) & 46\\
+$w^d_p\sim -\mathrm{HalfNormal}$ & site \code{w_p_d} (\code{NegHalfNormal}) & 48\\
+$w^d_o\sim\mathrm{HalfNormal}$ & site \code{w_o_d} & 50\\
+$v_k, v_d\sim\mathrm{HalfNormal}$ & sites \code{v_k}, \code{v_d}, \code{scale_v_kd} & 28, 52, 54\\
+$m_q\sim -\mathrm{HalfNormal}$ & site \code{m_q}, \code{scale_m_q} & 29, 56\\
+$v_q\sim\mathrm{HalfNormal}$ & site \code{v_q}, \code{scale_v_q} & 30, 58\\
+$p_u\sim\mathrm{Beta}(a_u,b_u)$ & site \code{p_u}, \code{a_u, b_u} = 1, 19 & 31, 60\\
+$p_r\sim\mathrm{Beta}(a_r,b_r)$ & site \code{p_r}, \code{a_r, b_r} = 1, 1 & 32, 62\\
+$\gamma\sim\mathrm{HalfNormal}$ & site \code{gamma}, \code{scale_gamma} & 33, 64\\
+$\tau\sim\mathrm{HalfNormal}$ & site \code{tau}, \code{scale_tau} & 34, 66\\
+$\varepsilon\sim\mathrm{HalfNormal}$ & site \code{eps}, \code{scale_eps} & 35, 68\\
+$\sigma_\text{soft}$ & \code{SIGMA_SOFT} & 121, 226--227\\
+$s_i^{t_0}\sim\mathcal N(m_0,v_0)$ & \code{skill_init}; site \code{s_{i}_0} & 111, 154\\
+$s_i^t\sim\mathcal N(s_i^{t-1}+\mathrm{expOff}_{\min(n,200)},\gamma^2+\tau^2\Delta t)$ & \code{skill_next}; site \code{s_{i}_{k}} & 114--117, 159\\
+$n$ (matches played before) & \code{n[i]} & 173, 176\\
+$\Delta t$ & \code{match["time"] - last_time[i]} & 177\\
+$p_i\sim\mathcal N(s_i^t+\mathrm{squadOffset},\beta^2)$ & site \code{p_{g}_{i}} & 186\\
+$t_i$ (time played) & \code{player["timeplayed"]} & 204, 215, 247\\
+$L$ (match length) & \code{match["L"]} & 215, 217\\
+$T_A, T_B$ & \code{TA_TB} & 210--218\\
+$d=T_A-T_B$ & \code{d} & 225\\
+$p^\text{opp}_i$ & \code{p_opp_i} & 199--206\\
+Outcome $O_g$ & site \code{O_{g}} & 230\\
+$\text{kills}_i\sim\max(0,\mathcal N((w^k_p p_i+w^k_o p^\text{opp}_i)t_i, v_k t_i))$ & \code{P_kills_i}; factor \code{kills_{g}_{i}} & 246--251\\
+$\text{deaths}_i\sim\max(0,\mathcal N((w^d_p p_i+w^d_o p^\text{opp}_i)t_i, v_d t_i))$ & \code{P_deaths_i}; factor \code{deaths_{g}_{i}} & 256--261\\
+$\text{quit}_i\sim\mathrm{Bernoulli}(\cdot)$ & \code{P_quits_i}; site \code{quits_{g}_{i}} & 265--268\\
+$p(\theta)$ & \code{P_theta} & 145--149\\
+$p(s\mid\theta)$ & \code{P_s} & 165--180\\
+$p(p_g\mid s,c_g,\theta)$ & \code{P_p_g} & 190--195\\
+$p(r_g\mid p_g,c_g,\theta)$ & \code{P_r_g} & 272--279\\
+$p(s,\theta\mid r,c)$ (unnormalised) & \code{trueskill2_model} & 284--289\\
+\bottomrule
+\end{longtable}
+
+%======================================================================
+\section{Standard deviation vs.\ variance check}
+
+NumPyro's \code{dist.Normal(loc, scale)} takes a standard deviation.
+\begin{center}
+\small\begin{tabular}{@{}lllll@{}}
+\toprule
+Quantity & Math (variance) & Code scale argument & Line & Verdict\\
+\midrule
+Initial skill & $v_0$ & \code{jnp.sqrt(v0)} & 111 & correct\\
+Skill transition & $\gamma^2+\tau^2\Delta t$ & \code{jnp.sqrt(...)} & 116 & correct (misnamed \code{var})\\
+Performance & $\beta^2$ & \code{jnp.square(beta)} & 186 & \textbf{mismatch}\\
+Kills & $v_k t_i$ & \code{jnp.sqrt(v_k*timeplayed)} & 248 & correct\\
+Deaths & $v_d t_i$ & \code{jnp.sqrt(v_d*timeplayed)} & 258 & correct\\
+Quit probit & $v_q$ & \code{jnp.sqrt(v_q)} & 266 & correct\\
+squadOffset prior & $\sigma_{sq}^2$ & \code{sigma_sq} & 40 & correct (std)\\
+experienceOffset prior & $\sigma_\text{exp}^2$ & \code{sigma_exp} & 42 & correct (std)\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+%======================================================================
+\section{Known issues and TODOs}\label{sec:issues}
+
+\begin{enumerate}[label=\textbf{I\arabic*.},ref=I\arabic*]
+\item\label{iss:beta} \textbf{Performance noise passes variance as std} (line 186):
+  \code{dist.Normal(s_i + ..., jnp.square(beta))} gives standard deviation $\beta^2$,
+  so the variance is $\beta^4$. Harmless while \code{beta = 1.0}, but wrong for any
+  other value; it should be \code{beta}. The model docstring (lines 89 and 95)
+  repeats \code{jnp.square(beta)}.
+\item\label{iss:pyif} \textbf{Python control flow on data} (line 239): \code{if x > 0}
+  works because observations are concrete Python floats, but it will fail if kills/deaths
+  are ever passed as traced JAX arrays (e.g.\ vectorised with \code{vmap}/plates, or passed
+  as jitted arguments). A \code{jnp.where} formulation would be needed then.
+\item \textbf{Fully unrolled Python loops}: \code{P_s}, \code{trueskill2_model},
+  \code{P_r_g}, \code{p_opp_i} and \code{TA_TB} loop in Python over matches and players,
+  creating one scalar site per (player, match). The traced graph grows linearly with the
+  data, so JIT compilation and NUTS will become slow on realistic datasets; no
+  \code{numpyro.plate} or array-based data format exists yet.
+\item \textbf{Placeholders}: \code{m0 = 1.0} and \code{v0 = 1.0} are marked as placeholders;
+  all hyperparameters (lines 25--35) are hand-set values.
+\item \textbf{Unused imports} (line 6): \code{MCMC}, \code{NUTS}, \code{MixedHMC}, \code{HMCGibbs}.
+\item \textbf{Edge cases not guarded}: a match with no opponents for some player makes
+  \code{p_opp_i} divide by zero (line 206); a player listed twice in one match produces
+  duplicate site names \code{p_{g}_{i}} (NumPyro error); \code{squad_size} outside
+  $1..4$ indexes out of range (JAX clamps silently); \code{L} is not checked to be positive.
+\item \textbf{Unused parameter entry}: \code{experienceOffset[0]} is sampled but never
+  enters the likelihood, since \code{n[i]} is incremented to at least 1 before
+  \code{skill_next} is called (lines 176--177); it is identified by its prior only.
+\item \textbf{Naming}: in \code{skill_next} the variable \code{var} holds a standard
+  deviation (line 116); \code{**theta} shadows the module-level \code{theta}; the comment on
+  line 113 writes \code{skill_init^{t-1}} for the previous skill.
+\item \textbf{Docstring typos} (lines 71--107, not code): \code{experinceOffset},
+  \code{gamme} (line 80), \code{P(deaths_i||p_g)} (line 83), \code{Bernouli} (line 87),
+  \code{jnp.multipy} (line 104), and \code{jnp.min(n,EXP_CAP)} where the code correctly uses
+  \code{jnp.minimum}.
+\item \textbf{Soft outcome approximation}: the deterministic draw-margin indicator is replaced by
+  a probit with fixed $\sigma_\text{soft}=0.1$ (line 121), a design choice to make the
+  likelihood differentiable for NUTS; results depend on this constant.
+\item \textbf{Environment}: \code{src/.vscode/settings.json} selects the \emph{system}
+  environment manager, not \code{.venv}; the editor may resolve a different interpreter.
+  The repository has no dependency manifest (\code{requirements.txt}/\code{pyproject.toml}).
+\item \textbf{Uncommitted work}: all likelihood code and the model function are uncommitted;
+  \code{.gitignore} itself is untracked.
+\end{enumerate}
+
+\paragraph{Note on \code{NegHalfNormal}.} It was checked (outside the repository, while writing
+this document) that \code{NegHalfNormal(1.0).log_prob(0.5)} is $-\infty$ and that NUTS samples of
+\code{w_o_k} and \code{m_q} stay negative, so the support constraint is respected by NumPyro
+0.22.0. A throw-away smoke test with two toy matches also traced \code{trueskill2_model} and ran
+\code{NUTS} (50 warm-up, 50 samples) without error. This is not a test that exists in the
+repository and says nothing about correctness of the posterior.
+
+%======================================================================
+\section{Planned / not yet implemented}\label{sec:planned}
+
+\begin{plannedbox}
+\noindent\planned{} \textbf{The items below do not exist in the code.}
+\begin{itemize}
+\item \textbf{Inference driver}: no code constructs \code{NUTS(trueskill2_model)} or runs
+  \code{MCMC}; the only reference is the comment on line 283
+  (\code{Run with NUTS(trueskill2_model) on `matches`}).
+\item \textbf{Entry point}: no \code{__main__} block or script.
+\item \textbf{Data}: no loader, no dataset, no conversion of real match logs into the
+  dict format of Section~\ref{sec:data}.
+\item \textbf{Vectorisation}: no plates / array-based representation (see Issue I3).
+\item \textbf{Posterior analysis}: no summaries, diagnostics, skill extraction or prediction.
+\item \textbf{Tests}: none.
+\end{itemize}
+
+\medskip
+\noindent\textbf{SKETCH ONLY --- not existing code.} A minimal driver using the
+existing model function could look like this:
+\begin{lstlisting}[numbers=none]
+# SKETCH -- not in the repository
+import jax
+from numpyro.infer import MCMC, NUTS
+from model import trueskill2_model
+
+matches = ...  # list of match dicts, sorted by time (format: lines 124-141)
+mcmc = MCMC(NUTS(trueskill2_model), num_warmup=500, num_samples=1000)
+mcmc.run(jax.random.PRNGKey(0), matches)
+mcmc.print_summary()
+samples = mcmc.get_samples()   # e.g. samples["s_3_5"], samples["gamma"]
+\end{lstlisting}
+\end{plannedbox}
+
+\end{document}

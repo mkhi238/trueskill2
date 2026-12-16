@@ -5,7 +5,6 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, RootModel, model_validator
 
-from model import SQUAD_MAX
 
 
 class Player(BaseModel):
@@ -13,7 +12,7 @@ class Player(BaseModel):
 
   player: int                                         #player id
   team: Literal[0, 1]                                 #0 = team A, 1 = team B
-  squad_size: int = Field(ge=1, le=SQUAD_MAX)         #indexes squadOffset
+  squad_size: int = Field(ge=1)                       #indexes squadOffset
   timeplayed: float = Field(gt=0)                     #std = sqrt(v * timeplayed)
   kills: float = Field(ge=0)                          #censored at 0, so counts are >= 0
   deaths: float = Field(ge=0)
