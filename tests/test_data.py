@@ -119,9 +119,24 @@ def test_run_nuts_smoke(matches):
   #a tiny NUTS run on the fixture: catches tracer errors (e.g. jnp data used as Python ints) and gives finite samples
   sim = InferTrueSkill2(n_players=4, n_matches=3, team_size=2, match_length=30.0, lam=2.0, seed=0)
   sim.matches = validate_matches(matches)
-  mcmc = sim.run_nuts(num_warmup=10, num_samples=10, num_chains=1, seed=0)
+  keys = ("player", "time", "team", "L", "timeplayed", "kills", "deaths", "quits", "squad_size", "outcome")
+  sim.data = dict(zip(keys, to_model_args(sim.matches)))      #same order as to_model_args; zip drops its squad_max
+  mcmc = sim.run_nuts(sim.data, num_warmup=10, num_samples=10, num_chains=1, seed=0, thinning=1)
   samples = mcmc.get_samples()
   assert samples["player_performance"].shape == (10, 3, 4)
+  assert all(jnp.isfinite(v).all() for v in samples.values())
+
+
+def test_run_svi_smoke(matches):
+  #a tiny SVI run on the fixture: the loss stays finite, and the samples hold theta and the skill sites evaluate.py reads
+  sim = InferTrueSkill2()
+  keys = ("player", "time", "team", "L", "timeplayed", "kills", "deaths", "quits", "squad_size", "outcome")
+  data = dict(zip(keys, to_model_args(validate_matches(matches))))
+  result, samples = sim.run_svi(data, num_steps=20, num_samples=10, seed=0)
+  assert result.losses.shape == (20,) and jnp.isfinite(result.losses).all()
+  assert set(samples) == set(model.theta) | {"skill_init", "skill_next"}
+  assert samples["skill_init"].shape == (10, 4)          #4 players
+  assert samples["skill_next"].shape == (10, 2, 4)       #most games per player is 3 -> 2 later skills
   assert all(jnp.isfinite(v).all() for v in samples.values())
 
 

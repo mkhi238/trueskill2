@@ -1,7 +1,13 @@
 import jax
 import jax.numpy as jnp
+import numpy as np
 import numpyro
 import numpyro.distributions as dist
+from numpyro.infer.reparam import LocScaleReparam
+from numpyro.contrib.control_flow import scan
+from numpyro import handlers
+
+
 
 '''
 The full model is (written by Mukund Hari):
@@ -41,9 +47,9 @@ P(p_g|s, c_g, theta) = jnp.prod(P(p_i|s, c_g, theta))
 
 '''
 #Fixed, no prior (for identifiability)
-beta = 1.0                              #performance noise std
+#beta = 1.0                              #performance noise std
 m0 = 1.0                                #initial skill mean
-v0 = 1.0                                #initial skill variance
+#v0 = 1.0                                #initial skill variance
 #squadOffset_1 = 0 (fixed, prepended in the model)
 
 #Sizes
@@ -61,6 +67,8 @@ a_r, b_r = 1.0, 1.0                     #p_r pseudocounts (a = perf-related quit
 scale_gamma = 0.1                       #skill drift per match std prior
 scale_tau = 0.05                        #skill drift per unit time std prior
 scale_eps = 0.5                         #draw margin prior
+scale_v0 = 1.0
+scale_beta = 1.0
 
 #theta (priors) in parameterized form
 #Normal, TruncatedNormal are all (mean, std_dev, UB/LB)
@@ -96,12 +104,17 @@ theta = {
   "tau" : dist.HalfNormal(scale_tau),
   #Draw margin
   "eps" : dist.HalfNormal(scale_eps),
+  #Initial skill variance
+  "v0" : dist.TruncatedNormal(0.0, scale_v0, low = 0),
+  #Randomness in Game (Beta)
+  "beta" : dist.TruncatedNormal(0.0, scale_beta, low = 0)
 }
 
 #Initial skill: s_i^{t0} ~ N(m0, v0)
-skill_init = dist.Normal(m0, jnp.sqrt(v0))
+def skill_init(**params):
+  return dist.Normal(m0, jnp.sqrt(params["v0"]))
 
-#n is # of matches played before this match
+#n is number of matches played before this match
 
 #Skill at later match: s_i^t ~ N(skill_init^{t-1} + experienceOffset_n, gamma^2 + tau^2 * dt)
 def skill_next(s_prev, n, time_diff, **theta):
@@ -134,31 +147,40 @@ def P_skill_next(i, skill_prev, n, time_diff, **params):
   return numpyro.sample(f"s_{i}_{n}", skill_next(skill_prev, n, time_diff, **params))
 
 
-#P(s|theta) = Product over i of P(skill_init_i) * Product over i, t of P(skill_next_i^t|skill_prev_i^{t-1}): goes through the matches in time order and samples each player's skill,
-#with P_skill_init on their first match and P_skill_next (skill_prev = their previously sampled skill) after that;
-#player is (G,N) player ids, time is (G,) match times; output is skill (G,N)
+#P(s|theta) = Product over i of P(skill_init_i) * Product over i, t of P(skill_next_i^t | skill_prev_i^{t-1})
+#player (G,N), time (G,); output is skill (G,N)
 def P_s(player, time, **params):
-  skill_prev, n, last_time = {}, {}, {}
-  s = []
-  for g, row in enumerate(player):
-    s_g = []
-    for i in row.tolist(): #player ids in game g, as plain ints
-      if i not in skill_prev:
-        n[i] = 0
-        s_i = P_skill_init(i)
-      else:
-        n[i] += 1 #n = matches played before this one
-        s_i = P_skill_next(i, skill_prev[i], n[i], time[g] - last_time[i], **params)
-      skill_prev[i], last_time[i] = s_i, time[g]
-      s_g.append(s_i)
-    s.append(s_g)
-  return jnp.array(s) #(G, N)
+  G, N = player.shape
+
+  #every game g and position j each player was in, in time order (one list per player id)
+  #np, not jnp: under NUTS jnp ops are traced, and nonzero needs real values
+  games = []
+  for i in np.unique(player):
+    g, j = np.nonzero(player == i)
+    games.append(list(zip(g.tolist(), j.tolist())))
+  K = max(len(v) for v in games)
+  game_idx, pos_idx = jnp.asarray([v + [(G, 0)] * (K - len(v)) for v in games]).transpose(2, 0, 1)   #(P,K) each, padded with game G
+  dt = jnp.diff(time[game_idx], axis=1)                                              #(P,K-1) time between a player's games
+
+  #Product over i of P(skill_init_i), non-centered (v0 is learned)
+  with handlers.reparam(config={"skill_init": LocScaleReparam(0)}):
+    skill_0 = numpyro.sample("skill_init", skill_init(**params).expand([len(games)]))   #(P,)
+
+  #Product over i, t of P(skill_next_i^t | skill_prev_i^{t-1}), non-centered
+  def next_skill(skill_prev, t):
+    with handlers.reparam(config={"skill_next": LocScaleReparam(0)}):
+      skill_t = numpyro.sample("skill_next", skill_next(skill_prev, t, dt[:, t - 1], **params))   #(P,)
+    return skill_t, skill_t
+  _, skill_rest = scan(next_skill, skill_0, jnp.arange(1, K))                        #(K-1,P)
+
+  skill = jnp.concatenate([skill_0[:, None], skill_rest.T], axis=1)                  #(P,K)
+  return jnp.zeros((G, N)).at[game_idx, pos_idx].set(skill, mode="drop")             #(G,N)
 
 
 #P(p|s, c, theta): samples every player's performance in every game, p ~ Normal(s + squadOffset, beta); output is performance (G,N)
 def P_performance(skill, squad_size, **params):
   squadOffset = jnp.concatenate([jnp.zeros(1), params["squadOffset"]])                #squadOffset_1 = 0 prepended
-  return numpyro.sample("player_performance", dist.Normal(skill + squadOffset[squad_size - 1], beta))
+  return numpyro.sample("player_performance", dist.Normal(skill + squadOffset[squad_size - 1], params["beta"]))
 
 
 #TA = sum(timeplayed_i * p_i / L) over team A, TB = sum(timeplayed_j * p_j / L) over team B; output is (TA, TB)
@@ -239,6 +261,7 @@ def P_r(team, timeplayed, L, outcome, kills, performance, deaths, quits, **param
 def trueskill2_model(player, time, team, L, timeplayed, kills, deaths, quits, squad_size, outcome, squad_max):
   squad_max = max(squad_max, int(squad_size.max()))
   params = P_theta(squad_max)
-  skill = P_s(player, time, **params) #skill = (G,N)
+  #skill = (G,N)
+  skill = P_s(player, time, **params)
   performance = P_performance(skill, squad_size, **params)
   return P_r(team, timeplayed, L, outcome, kills, performance, deaths, quits, **params)

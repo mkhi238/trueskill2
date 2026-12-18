@@ -52,8 +52,9 @@ This document specifies the statistical model implemented in \code{src/model.py}
 Bayesian variant of TrueSkill2 \cite{minka2018} written in NumPyro, in which the global
 parameters $\theta$ receive priors and are inferred jointly with the per-match player skills.
 It lists every variable, the generative story, the posterior factorization, the priors, the
-likelihood terms (outcome, kills, deaths, quits), identifiability constraints and the intended
-inference approach. Each component is labelled with its implementation status. All numeric
+likelihood terms (outcome, kills, deaths, quits), identifiability constraints, the vectorized
+(array and plate) form of the model, the NUTS inference setup with its latest simulation result,
+and the planned real-data setup. Each component is labelled with its implementation status. All numeric
 hyperparameter values quoted here are copied from the code; they are current settings, not
 tuned or justified values, and several are explicitly placeholders.
 \end{abstract}
@@ -65,76 +66,80 @@ tuned or justified values, and several are explicitly placeholders.
 \label{sec:status}
 
 \statusbox{implgreen}{%
-\textbf{\textcolor{implgreen}{Present in \code{src/model.py}:}}
+\textbf{\textcolor{implgreen}{Present in the code:}}
 \begin{itemize}[leftmargin=*,itemsep=1pt]
-  \item Fixed constants $\beta$, $m_0$, $v_0$ and the size constants \code{SQUAD\_MAX}, \code{EXP\_CAP}.
-  \item Prior dictionary \code{theta} for all global parameters, including the
-        \code{NegHalfNormal} helper (Section~\ref{sec:priors}); sampling via \code{P\_theta}.
+  \item Fixed constants $\beta$, $m_0$, $v_0$, the size constant \code{EXP\_CAP} and the model
+        input \code{squad\_max} (which replaced the old \code{SQUAD\_MAX} constant).
+  \item Prior dictionary \code{theta} for all global parameters, with sign-constrained
+        parameters as \code{TruncatedNormal} (Section~\ref{sec:priors}); sampling via \code{P\_theta}.
   \item Skill prior and skill dynamics: \code{skill\_init}, \code{skill\_next},
         \code{P\_skill\_init}, \code{P\_skill\_next}, \code{P\_s} (Section~\ref{sec:skill}).
-  \item Performance model \code{P\_p\_i}, \code{P\_p\_g}, the helpers \code{p\_opp\_i} and
-        \code{TA\_TB} (Section~\ref{sec:perf}).
-  \item Likelihood terms \code{P\_O\_g} (soft outcome), \code{P\_kills\_i},
-        \code{P\_deaths\_i} (censored Normal via \code{censored\_normal\_logp} and
-        \code{numpyro.factor}), \code{P\_quits\_i}, combined in \code{P\_r\_g}
-        (Section~\ref{sec:lik}).
-  \item The full model function \code{trueskill2\_model(matches)}.
+  \item Vectorized performance model \code{P\_performance} and the helper \code{TA\_TB}
+        (Section~\ref{sec:perf}).
+  \item Vectorized likelihood terms \code{P\_O} (soft outcome), \code{P\_kills},
+        \code{P\_deaths} (censored Normal via \code{dist.LeftCensoredDistribution}),
+        \code{P\_quits}, combined under \code{numpyro.plate} in \code{P\_r}
+        (Sections~\ref{sec:lik} and~\ref{sec:plates}).
+  \item The full model function \code{trueskill2\_model(player, time, team, L, timeplayed,
+        kills, deaths, quits, squad\_size, outcome, squad\_max)}, which takes arrays.
+  \item Simulation from the model and NUTS fitting (\code{src/infer.py}, \code{src/main.py});
+        data validation (\code{data/data\_generator.py}); 22 passing test cases
+        (\code{tests/test\_data.py}). See Section~\ref{sec:inference}.
 \end{itemize}
 }
 
 \statusbox{planred}{%
 \textbf{\textcolor{planred}{Planned / not yet implemented:}}
 \begin{itemize}[leftmargin=*,itemsep=1pt]
-  \item Running inference: \code{MCMC}/\code{NUTS} are imported but no \code{MCMC(NUTS(trueskill2\_model), ...)}
-        call, warm-up/sample settings, chain configuration or diagnostics exist yet (Section~\ref{sec:inference}).
-  \item Data loading/preprocessing into the \code{matches} format (only documented in a docstring).
+  \item Faster-mixing skill chain: non-centred skill steps and/or a \code{jax.lax.scan}
+        over matches in place of the Python loop in \code{P\_s}, because $\gamma$ did not
+        converge in the latest simulation (Section~\ref{sec:inference}).
+  \item A data loader that turns the exported Deadlock parquet file into the model's arrays,
+        and the choice of time units for $L_g$, $t_i$ and $\Delta t_i$ (Section~\ref{sec:data}).
   \item Choice of non-placeholder values for $m_0$, $v_0$ and the hyperparameters.
-  \item Any testing/validation of the model (e.g.\ prior predictive checks, simulated-data recovery).
 \end{itemize}
 }
-
-\noindent\textbf{Note on the brief vs.\ code.} The project brief for this document listed the
-performance model, the outcome/kills/deaths/quit likelihoods and the full model function as
-still to be implemented. The current \code{src/model.py} already contains code for all of
-them, so this document describes them as \emph{written in code} (following the code), while
-noting that none of it has yet been run under an inference algorithm. Only the inference
-step itself is marked as planned.
 
 % ===========================================================================
 \section{Notation and variables}
 \label{sec:notation}
 
 Matches are indexed by $g = 1,\dots,G$ and are processed in increasing order of match time.
-Players are indexed by $i$. Each match has two teams, $A$ (code: \code{team = 0}) and
-$B$ (\code{team = 1}).
+Players are indexed by $i$ (the player id). Every match has the same number of players $N$;
+in the code a player's position within match $g$ is a column $j = 1,\dots,N$ of the
+$(G,N)$ data arrays, and \code{player[g, j]} holds the id $i$ in that column. The order of
+the columns within a match carries no meaning (Section~\ref{sec:plates}). Each match has two
+teams, $A$ (code: \code{team = 0}) and $B$ (\code{team = 1}).
 
 \begin{longtable}{>{\raggedright}p{0.21\linewidth} >{\raggedright}p{0.30\linewidth} p{0.41\linewidth}}
 \toprule
 Symbol & Code name & Meaning \\
 \midrule
 \endhead
-\multicolumn{3}{l}{\emph{Observed per match $g$ (context $c_g$ and results $r_g$)}}\\
-$\text{time}_g$ & \code{match["time"]} & Time at which match $g$ was played. \\
-$L_g$ & \code{match["L"]} & Match length. \\
-$O_g$ & \code{match["outcome"]} & Outcome: 0 = team $A$ wins, 1 = team $B$ wins, 2 = draw. \\
-$\text{team}_i$ & \code{player["team"]} & Team of player $i$ in the match (0 or 1). \\
-$k_i$ & \code{player["squad\_size"]} & Squad size of player $i$, $1,\dots,\code{SQUAD\_MAX}$. \\
-$t_i$ & \code{player["timeplayed"]} & Time player $i$ was in the match ($>0$). \\
-$K_i$ & \code{player["kills"]} & Kills of player $i$ (non-negative). \\
-$D_i$ & \code{player["deaths"]} & Deaths of player $i$ (non-negative). \\
-$Q_i$ & \code{player["quits"]} & 1 if player $i$ quit, else 0. \\
-$n_i$ & \code{n[i]} & Number of matches player $i$ played before the current one (derived). \\
-$\Delta t_i$ & \code{time\_diff} & $\text{time}_g$ minus the time of player $i$'s previous match (derived). \\
+\multicolumn{3}{l}{\emph{Observed per match $g$ (context $c_g$ and results $r_g$); shape $(G,)$}}\\
+$\text{time}_g$ & \code{time[g]} & Time at which match $g$ was played. \\
+$L_g$ & \code{L[g]} & Match length. \\
+$O_g$ & \code{outcome[g]} & Outcome: 0 = team $A$ wins, 1 = team $B$ wins, 2 = draw. \\
+\multicolumn{3}{l}{\emph{Observed per player-match; shape $(G,N)$}}\\
+$i$ & \code{player[g, j]} & Player id. \\
+$\text{team}_i$ & \code{team[g, j]} & Team of player $i$ in the match (0 or 1). \\
+$k_i$ & \code{squad\_size[g, j]} & Squad size of player $i$, $1,\dots,\code{squad\_max}$. \\
+$t_i$ & \code{timeplayed[g, j]} & Time player $i$ was in the match ($>0$). \\
+$K_i$ & \code{kills[g, j]} & Kills of player $i$ (non-negative). \\
+$D_i$ & \code{deaths[g, j]} & Deaths of player $i$ (non-negative). \\
+$Q_i$ & \code{quits[g, j]} & 1 if player $i$ quit, else 0. \\
+$n_i$ & \code{n[i]} & Number of matches player $i$ played before the current one (derived in \code{P\_s}). \\
+$\Delta t_i$ & \code{time\_diff} & $\text{time}_g$ minus the time of player $i$'s previous match (derived in \code{P\_s}). \\
 \midrule
 \multicolumn{3}{l}{\emph{Latent per player-match}}\\
-$s_i^{t}$ & site \code{s\_\{i\}\_\{k\}} & Skill of player $i$ at their $k$-th match ($k=0$ is the first). \\
-$p_i$ & site \code{p\_\{g\}\_\{i\}} & Performance of player $i$ in match $g$. \\
-$\bar p^{\,\text{opp}}_i$ & \code{p\_opp\_i(...)} & Time-weighted mean opponent performance (deterministic). \\
-$T_A, T_B$ & \code{TA\_TB(...)} & Team performances (deterministic). \\
-$d_g$ & \code{d} & $T_A - T_B$. \\
+$s_i^{t}$ & site \code{s\_\{i\}\_\{n\}} & Skill of player $i$ at the match where $n_i = n$ ($n=0$ is the first). \code{P\_s} returns them as a $(G,N)$ array. \\
+$p_i$ & site \code{player\_performance} $(G,N)$ & Performance of player $i$ in match $g$. \\
+$\bar p^{\,\text{opp}}_i$ & \code{performance\_opp} in \code{P\_r} & Time-weighted mean opponent performance (deterministic, $(G,N)$). \\
+$T_A, T_B$ & \code{TA\_TB(...)} & Team performances (deterministic, $(G,)$ each). \\
+$d_g$ & \code{diff} & $T_A - T_B$. \\
 \midrule
 \multicolumn{3}{l}{\emph{Global parameters $\theta$ (all sampled by \code{P\_theta})}}\\
-$\sq_k$, $k\ge 2$ & \code{squadOffset} (length $\code{SQUAD\_MAX}-1$) & Performance shift for squad size $k$. \\
+$\sq_k$, $k\ge 2$ & \code{squadOffset} (length $\code{squad\_max}-1$) & Performance shift for squad size $k$. \\
 $\ex_j$,\newline $j=0..200$ & \code{experienceOffset} (length\newline $\code{EXP\_CAP}+1$) & Skill shift after $j$ previous matches. \\
 $w_p^k, w_o^k$ & \code{w\_p\_k}, \code{w\_o\_k} & Kill-rate weights on own / opponent performance. \\
 $w_p^d, w_o^d$ & \code{w\_p\_d}, \code{w\_o\_d} & Death-rate weights on own / opponent performance. \\
@@ -207,11 +212,12 @@ with the factors
 \end{align}
 Equation~\eqref{eq:ptheta} assumes the global parameters are a priori independent.
 In the code, $p(\theta)$ is \code{P\_theta}, $p(s\mid\theta)$ is \code{P\_s},
-$p(p_g\mid\cdot)$ is \code{P\_p\_g} and $p(r_g\mid\cdot)$ is \code{P\_r\_g}.
+$\prod_g p(p_g\mid\cdot)$ is \code{P\_performance} and $\prod_g p(r_g\mid\cdot)$ is \code{P\_r};
+the last two handle all matches at once on $(G,N)$ arrays (Section~\ref{sec:plates}).
 
 \paragraph{Treatment of the integral over $p_g$.}
 The code does not integrate $p_g$ out analytically. The performances $p_i$ are sampled as
-latent variables (\code{numpyro.sample("p\_\{g\}\_\{i\}", ...)}), so an MCMC sampler targets the
+latent variables (one $(G,N)$ site,\newline \code{numpyro.sample("player\_performance", ...)}), so an MCMC sampler targets the
 augmented posterior $p(s, \theta, \{p_g\} \mid r, c)$; marginalizing over the $p_g$ samples
 recovers~\eqref{eq:posterior}. This is the approach stated in the comment above
 \code{trueskill2\_model}.
@@ -221,17 +227,20 @@ recovers~\eqref{eq:posterior}. This is the approach stated in the comment above
 \label{sec:priors}
 \implemented
 
-The negative half-normal is implemented as an affine transform of a half-normal:
-\begin{equation}
-  X \sim \NHN(\sigma) \iff -X \sim \HN(\sigma), \qquad \operatorname{supp}(X) = (-\infty, 0].
-\end{equation}
-In code: 
-\code{NegHalfNormal(s)} $=$ \code{TransformedDistribution(HalfNormal(s),}\\
-\hspace*{2em}\code{AffineTransform(0.0, scale=-1.0))}.
+Non-negative and non-positive parameters are given half-normal priors written as
+truncated Normals with zero mean:
+\begin{gather}
+  \HN(\sigma) = \code{TruncatedNormal(0, }\sigma\code{, low=0)},\\
+  \NHN(\sigma) = \code{TruncatedNormal(0, }\sigma\code{, high=0)},
+\end{gather}
+so $X \sim \NHN(\sigma) \iff -X \sim \HN(\sigma)$, with $\operatorname{supp}(X) = (-\infty, 0]$.
+The truncated form gives NumPyro the correct support, so NUTS never proposes a value of the
+wrong sign. $\gamma$, $\tau$ and $\varepsilon$ use \code{dist.HalfNormal} directly, which is the
+same law as $\HN$.
 
 The priors, with hyperparameter values exactly as currently set in the code, are:
 \begin{align}
-  \sq_1 &= 0, \quad \sq_k \sim \N(0, \sigma_{sq}^2),\ k = 2,\dots,4, && \sigma_{sq} = 1, \\
+  \sq_1 &= 0, \quad \sq_k \sim \N(0, \sigma_{sq}^2),\ k = 2,\dots,\code{squad\_max}, && \sigma_{sq} = 1, \\
   \ex_j &\sim \N(\mu_{exp}, \sigma_{exp}^2),\ j = 0,\dots,200, && \mu_{exp} = 0,\ \sigma_{exp} = 0.1, \\
   w_p^k,\ w_o^d &\sim \HN(\sigma_w), && \sigma_w = 1, \\
   w_o^k,\ w_p^d &\sim \NHN(\sigma_w), && \sigma_w = 1, \\
@@ -244,6 +253,15 @@ The priors, with hyperparameter values exactly as currently set in the code, are
   \tau &\sim \HN(\sigma_\tau), && \sigma_\tau = 0.05, \\
   \varepsilon &\sim \HN(\sigma_\varepsilon), && \sigma_\varepsilon = 0.5.
 \end{align}
+
+\paragraph{Number of squad offsets.} \code{squad\_max} is an input of
+\code{trueskill2\_model}, not a constant. The model first raises it to the largest squad size in
+the data, \code{squad\_max = max(squad\_max, int(squad\_size.max()))}, and \code{P\_theta} then
+expands the \code{squadOffset} prior to $\code{squad\_max}-1$ entries ($k = 2,\dots,\code{squad\_max}$).
+Both \code{simulate\_matches} and \code{run\_nuts} pass \code{squad\_max = 6}, so 5 offsets are
+sampled. Offsets for squad sizes that never occur in the data are informed by their prior only;
+in the planned Deadlock data every player has squad size 1 (Section~\ref{sec:data}), so all of
+them would be.
 
 \paragraph{Sign constraints.} The signs encode the expected direction of each effect:
 a better own performance should increase kills ($w_p^k\ge0$) and decrease deaths
@@ -287,7 +305,7 @@ Each is fixed to remove an unidentifiable degree of freedom of the likelihood.
     and against $\gamma$, $\tau$ and $\ex$.
   \item[$\sq_1 = 0$ (reference category).] Squad offsets add to skill exactly like a location
     shift; only differences between squad sizes are identified. Solo players ($k=1$) are the
-    baseline. In code, \code{P\_p\_i} prepends a zero,\newline \code{concatenate([zeros(1), squadOffset])},
+    baseline. In code, \code{P\_performance} prepends a zero,\newline \code{concatenate([zeros(1), squadOffset])},
     and indexes it by \code{squad\_size - 1}.
 \end{description}
 
@@ -313,10 +331,24 @@ all players with $\ge 200$ previous matches share $\ex_{200}$.
 \paragraph{Code mapping.} \code{skill\_init = Normal(m0, sqrt(v0))};
 \code{skill\_next} returns \code{Normal(s\_prev + experienceOffset[minimum(n, EXP\_CAP)],
 sqrt(gamma\textasciicircum2 + tau\textasciicircum2 * time\_diff))}.
-\code{P\_s} iterates over matches in time order. On a player's first appearance it sets
-$n_i=0$ and samples \code{s\_\{i\}\_0}; on later appearances it increments $n_i$ (so $n_i$ is the
-number of previous matches) and samples \code{s\_\{i\}\_\{n\}} conditioned on the previously
-sampled skill. The output is a list over matches of \code{\{player id: s\_i\}}.
+\code{P\_s(player, time, **params)} iterates in Python over the rows of the $(G,N)$
+\code{player} array (matches, in time order) and over the ids in each row. On a player's first
+appearance it sets $n_i=0$ and samples \code{s\_\{i\}\_0}; on later appearances it increments
+$n_i$ (so $n_i$ is the number of previous matches) and samples \code{s\_\{i\}\_\{n\}} conditioned
+on the previously sampled skill. It returns the skills as a $(G,N)$ array aligned with
+\code{player}. The ids are used as dictionary keys and in site names, so \code{player} must be a
+concrete NumPy array, not a JAX array (Section~\ref{sec:inference}).
+
+\paragraph{Why this part is not a plate.} Each player's skills form a Markov chain: $s_i^{t}$
+depends on $s_i^{t-1}$. The draws are therefore not conditionally independent across matches, and
+\code{P\_s} remains a sequential loop with one scalar sample site per player-match, while every
+other part of the model is vectorized.
+
+\statusbox{planred}{%
+\planned\ Because $\gamma$ mixed poorly in the latest simulation (Section~\ref{sec:inference}),
+this part is planned to change: the skill steps are to be non-centred (sample standardized
+increments and form $s_i^{t} = s_i^{t-1} + \ex_{\min(n_i,200)} + \sqrt{\gamma^2+\tau^2\Delta t_i}\,z$)
+and/or the loop is to be written with \code{jax.lax.scan}. Neither change is in the code yet.}
 
 \paragraph{Observation.} Because the first match uses~\eqref{eq:sinit} (no offset) and the
 first transition already has $n_i = 1$, the component $\ex_0$ never enters the likelihood;
@@ -325,7 +357,7 @@ it is sampled but its posterior equals its prior. This is harmless but slightly 
 % ===========================================================================
 \section{Performance model}
 \label{sec:perf}
-\untested
+\implemented
 
 Given skills, performances in match $g$ are conditionally independent:
 \begin{equation}
@@ -348,13 +380,22 @@ performance of the opposing team,
 Note the different normalizations: $T_A, T_B$ divide by match length $L_g$ (a sum), whereas
 $\bar p^{\,\text{opp}}_i$ divides by total opponent time played (a weighted mean).
 
-\paragraph{Code mapping.} \code{P\_p\_i}, \code{P\_p\_g}, \code{TA\_TB}, \code{p\_opp\_i}.
-See Section~\ref{sec:param} for a discrepancy in the scale passed in \code{P\_p\_i}.
+\paragraph{Code mapping.} \code{P\_performance(skill, squad\_size, **params)} samples the
+whole $(G,N)$ site \code{player\_performance} from
+\code{Normal(skill + squadOffset[squad\_size - 1], beta)}, with $\beta$ passed as the standard
+deviation. \code{TA\_TB(performance, team, timeplayed, L)} computes~\eqref{eq:team} for all
+matches at once: \code{jnp.where(team == 0, timeplayed * performance, 0.0)} keeps team $A$'s
+terms, sums over players and divides by $L$ (likewise \code{team == 1} for $B$), returning
+\code{(TA, TB)} of shape $(G,)$ each. \code{P\_r} computes~\eqref{eq:popp} from the same masks:
+the opponents' time-weighted mean is $T_B L_g / \sum_{j\in B} t_j$ for a player on team $A$ and
+$T_A L_g / \sum_{j\in A} t_j$ for a player on team $B$, broadcast back to $(G,N)$ with
+\code{jnp.where(team == 0, avg\_B, avg\_A)}. Because teams are found from \code{team} and not
+from column positions, the result does not depend on the order of players within a match.
 
 % ===========================================================================
 \section{Likelihood of match results}
 \label{sec:lik}
-\untested
+\implemented
 
 \subsection{Outcome}
 \label{sec:outcome}
@@ -378,6 +419,8 @@ version with fixed width $\sigma_{\text{soft}} = 0.1$ (\code{SIGMA\_SOFT}):
   \label{eq:outcome-soft}
 \end{align}
 and $O_g \sim \Cat(P_A, P_B, P_{\text{draw}})$ with categories $0,1,2$ as in the data format.
+In code (\code{P\_O}) the three probabilities are $(G,)$ arrays stacked into a $(G,3)$ matrix, and
+all outcomes are scored by one observed site \code{outcomes} of shape $(G,)$.
 Since $\varepsilon\ge0$, $P_A + P_B \le 1$ so $P_{\text{draw}}\ge0$ analytically. The code
 additionally clips the three probabilities to $[10^{-12}, 1]$ and renormalizes, to avoid
 $\log 0$. As $\sigma_{\text{soft}}\to0$,~\eqref{eq:outcome-soft} recovers~\eqref{eq:outcome-hard}.
@@ -402,11 +445,13 @@ censored log-likelihood (with $\mu$, $\sigma^2$ the mean and variance above)
   \end{cases}
   \label{eq:censored}
 \end{equation}
-NumPyro has no built-in censored Normal, so \code{censored\_normal\_logp} computes
-\eqref{eq:censored} and \code{numpyro.factor} adds it directly to the joint log density
-(sites \code{kills\_\{g\}\_\{i\}}, \code{deaths\_\{g\}\_\{i\}}). The branch on $x>0$ is a Python
-\code{if} on observed data, which is valid because $x$ is a concrete number, not a traced value.
-Counts are treated as continuous; there is no discreteness correction.
+The code uses NumPyro's \code{dist.LeftCensoredDistribution(dist.Normal(mu, std),
+censored=(x == 0))}, which scores censored entries by the Normal CDF at the censoring point 0 and
+the others by the Normal density, i.e.\ exactly~\eqref{eq:censored}. The observed $(G,N)$ sites are
+\code{kills} and \code{deaths}; the censoring mask is an array, so no Python branch on the data is
+needed. When the model is run forward to simulate (\code{kills = None}), \code{censored = False}
+and the site draws from the uncensored Normal; \code{simulate\_matches} then applies the
+$\max(0,\cdot)$. Counts are treated as continuous; there is no discreteness correction.
 
 \subsection{Quits}
 \label{sec:quit}
@@ -421,14 +466,54 @@ noisy threshold:
 The $\Phi$ term equals $P(p_i - \bar p^{\,\text{opp}}_i < m_q + \eta)$ with $\eta\sim\N(0,v_q)$:
 the probability that the player's performance gap to their opponents falls below the
 (negative) ragequit threshold. $1-(1-p_u)(1-\cdot)$ is a noisy-OR of the two causes, so
-$P(Q_i=1)\in[p_u, 1]$.
+$P(Q_i=1)\in[p_u, 1]$. In code (\code{P\_quits}) this is one observed $(G,N)$
+Bernoulli site \code{quits}.
 
 \subsection{Full model function}
-\code{trueskill2\_model(matches)} composes the pieces in the order of~\eqref{eq:posterior}:
-\code{params = P\_theta()}; \code{s = P\_s(matches, params)}; then, for each match $g$,
-\code{p\_g = P\_p\_g(g, match, s[g], params)} and \code{P\_r\_g(g, match, p\_g, params)}.
-Data are a Python list of dicts sorted by time (format in the code docstring), and the model
-is written with Python loops, so every player-match creates its own named sample site.
+\code{trueskill2\_model(player, time, team, L, timeplayed, kills, deaths,}\newline
+\code{quits, squad\_size, outcome, squad\_max)} composes the pieces in the order of~\eqref{eq:posterior}: it raises
+\code{squad\_max} to the data's largest squad size, then calls
+\code{params = P\_theta(squad\_max)}; \code{skill = P\_s(player, time, **params)} ($(G,N)$);
+\code{performance = P\_performance(skill, squad\_size, **params)} ($(G,N)$); and
+\code{P\_r(team, timeplayed, L, outcome, kills, performance,}\newline
+\code{deaths, quits, **params)}, which adds all result likelihoods. Passing \code{None} for \code{kills}, \code{deaths}, \code{quits} and
+\code{outcome} makes the same function simulate those results.
+
+% ===========================================================================
+\section{Vectorized form: plates and shapes}
+\label{sec:plates}
+\implemented
+
+Data enter the model as arrays. With $G$ matches and $N$ players per match:
+\begin{center}\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Shape & Arrays & Role \\
+\midrule
+$(G,N)$ & \code{player}, \code{team}, \code{timeplayed}, \code{squad\_size} & context $c_g$, per player \\
+$(G,N)$ & \code{kills}, \code{deaths}, \code{quits} & results $r_g$, per player \\
+$(G,)$ & \code{time}, \code{L} & context $c_g$, per match \\
+$(G,)$ & \code{outcome} & result $r_g$, per match \\
+scalar & \code{squad\_max} & size of \code{squadOffset} (plus one) \\
+\bottomrule
+\end{tabular}
+\end{center}
+A \code{numpyro.plate} declares that the draws inside it are conditionally independent along an
+array dimension, so one sample statement covers the whole dimension. \code{P\_r} uses
+\begin{itemize}[itemsep=1pt]
+  \item \code{plate("games", G)} around \code{P\_O}: one observed site \code{outcomes}, shape $(G,)$;
+  \item \code{plate("games", G, dim=-2)} and \code{plate("players", N, dim=-1)} around
+        \code{P\_kills}, \code{P\_deaths}, \code{P\_quits}: observed sites \code{kills},
+        \code{deaths}, \code{quits}, shape $(G,N)$ each.
+\end{itemize}
+The latent performances are one $(G,N)$ site \code{player\_performance} (\code{P\_performance},
+sampled outside a plate; its shape comes from the \code{skill} array). This replaces the earlier
+scalar sites \code{p\_\{g\}\_\{i\}}, \code{kills\_\{g\}\_\{i\}}, \code{deaths\_\{g\}\_\{i\}},
+\code{quits\_\{g\}\_\{i\}} and \code{O\_\{g\}}. Only the skills keep one scalar site per
+player-match (\code{s\_\{i\}\_\{n\}}, Section~\ref{sec:skill}).
+
+The arrays assume every match has exactly $N$ players; matches with fewer players cannot be
+stored in the $(G,N)$ layout and have to be dropped (or padded, which the model does not support).
 
 % ===========================================================================
 \section{Parameterization check (variance vs.\ standard deviation)}
@@ -441,7 +526,7 @@ Term & Math (variance) & Code \code{scale} & OK? \\
 \midrule
 Initial skill & $v_0$ & \code{jnp.sqrt(v0)} & yes \\
 Skill transition & $\gamma^2+\tau^2\Delta t$ & \code{sqrt(square(gamma)+square(tau)*time\_diff)} & yes \\
-Performance & $\beta^2$ & \code{jnp.square(beta)} & \textbf{no} (see below) \\
+Performance & $\beta^2$ & \code{beta} & yes \\
 Kills & $v_k t_i$ & \code{jnp.sqrt(v\_k*timeplayed)} & yes \\
 Deaths & $v_d t_i$ & \code{jnp.sqrt(v\_d*timeplayed)} & yes \\
 Quit noise & $v_q$ & \code{jnp.sqrt(v\_q)} & yes \\
@@ -452,11 +537,10 @@ Squad/exp.\ priors & $\sigma_{sq}^2$, $\sigma_{exp}^2$ & \code{sigma\_sq}, \code
 \end{center}
 
 \begin{itemize}[itemsep=2pt]
-  \item \textbf{Performance scale.} \code{P\_p\_i} (and the model docstring) pass
-    \code{jnp.square(beta)} $=\beta^2$ as NumPyro's \code{scale}, i.e.\ as a standard
-    deviation. The intended variance is $\beta^2$, so the scale should be $\beta$. Because
-    $\beta=1$ the two coincide numerically and the current model is unaffected, but the code
-    would be wrong if $\beta$ were changed.
+  \item \textbf{Performance scale.} \code{P\_performance} passes \code{beta} as NumPyro's
+    \code{scale}, which is correct for variance $\beta^2$. The math docstring at the top of
+    \code{model.py} still writes \code{jnp.square(beta)}; the two agree numerically while
+    $\beta=1$.
   \item \textbf{Naming.} In \code{skill\_next} the local variable is called \code{var} but holds
     a standard deviation (the square root is already applied); the computation is correct.
     The comment above it writes $\N(\cdot, \gamma^2+\tau^2 dt)$ in variance notation.
@@ -475,7 +559,7 @@ Squad/exp.\ priors & $\sigma_{sq}^2$, $\sigma_{exp}^2$ & \code{sigma\_sq}, \code
   \item Performances are conditionally independent across players given skills; a single
         noise level $\beta$ applies to everyone.
   \item Squad effects enter only as an additive offset by squad size (capped at
-        \code{SQUAD\_MAX} $=4$); squad membership itself is not modelled.
+        \code{squad\_max}); squad membership itself is not modelled.
   \item Team strength is additive in time-weighted player performances; partial participation
         is handled through $t_i/L_g$.
   \item Kills and deaths are conditionally independent given performances, with mean and
@@ -484,39 +568,128 @@ Squad/exp.\ priors & $\sigma_{sq}^2$, $\sigma_{exp}^2$ & \code{sigma\_sq}, \code
         (noisy-OR of unrelated and ragequit causes); a quit does not feed back into skill.
   \item The outcome likelihood is a soft (probit) approximation of a hard threshold rule
         with fixed width $\sigma_{\text{soft}}=0.1$, which is not inferred.
-  \item Exactly two teams per match (\code{team} $\in\{0,1\}$).
+  \item Exactly two teams per match (\code{team} $\in\{0,1\}$), and the same number of
+        players $N$ in every match (array layout, Section~\ref{sec:plates}).
 \end{itemize}
 
 % ===========================================================================
 \section{Inference approach}
 \label{sec:inference}
-\planned
+\implemented
 
-\statusbox{planred}{%
-The intended inference algorithm is the No-U-Turn Sampler (NUTS), an adaptive Hamiltonian
-Monte Carlo method, as provided by NumPyro: \code{MCMC(NUTS(trueskill2\_model), ...).run(key, matches)}.
-\code{MCMC}, \code{NUTS}, \code{MixedHMC} and \code{HMCGibbs} are imported in \code{model.py},
-but no inference call, warm-up/sample counts, number of chains, initialization strategy or
-convergence diagnostics are implemented yet.}
+\code{src/infer.py} defines \code{InferTrueSkill2}, which simulates data from the model and fits
+it with the No-U-Turn Sampler (NUTS) from NumPyro; \code{src/main.py} runs the full check.
+\begin{itemize}[itemsep=2pt]
+  \item \textbf{Simulation} (\code{simulate\_matches}). Match times are cumulative sums of
+        $\mathrm{Exponential}(\lambda)$ gaps. Each match draws two teams of \code{team\_size}
+        players at random from \code{n\_players}; every player is solo (\code{squad\_size} $=1$)
+        and plays the full match ($t_i = L$). The model is run forward under
+        \code{handlers.trace} with \code{kills}, \code{deaths}, \code{quits}, \code{outcome} set to
+        \code{None} and \code{squad\_max = 6}; the sampled results are copied into the match dicts
+        (kills and deaths through $\max(0,\cdot)$), the dicts are checked by
+        \code{validate\_matches}, and all latent sites ($\theta$, \code{s\_\{i\}\_\{n\}},
+        \code{player\_performance}) are kept as the ground truth.
+  \item \textbf{Fitting} (\code{run\_nuts}). The match dicts are converted to the arrays of
+        Section~\ref{sec:plates} and passed to
+        \code{MCMC(NUTS(trueskill2\_model, step\_size=1.25, adapt\_step\_size=True), ...)} with
+        \code{chain\_method="sequential"}, \code{squad\_max = 6} and
+        \code{extra\_fields=("diverging",)}; \code{divergence()} reports the percentage of
+        divergent transitions.
+  \item \textbf{Settings in \code{main.py}.} 25 matches, 20 players, 4 vs 4 ($N=8$), $L=1$,
+        $\lambda = 2$, 500 warm-up and 500 samples per chain, 2 chains.
+\end{itemize}
 
-Points relevant to the planned implementation, derived from the current code:
+\paragraph{NumPy vs.\ JAX arrays for the inputs.} Under NUTS, NumPyro evaluates the model with the
+data arguments as JAX tracers. The model uses two inputs as ordinary Python integers:
+\code{player} (\code{row.tolist()} in \code{P\_s}, for dictionary keys and site names) and
+\code{squad\_size} (\code{int(squad\_size.max())} in \code{trueskill2\_model}). Either one passed
+as a \code{jnp} array raises \code{ConcretizationTypeError} at those lines, so \code{run\_nuts}
+passes both as NumPy arrays and the other inputs as \code{jnp} arrays. The NUTS smoke test in
+\code{tests/test\_data.py} guards against this.
+
+Points relevant to inference, derived from the current code:
 \begin{itemize}[itemsep=2pt]
   \item \textbf{All latent variables are continuous.} The outcome is smoothed and the
-        censored likelihoods are added with \code{numpyro.factor}, so no discrete latent
-        variable needs to be enumerated and NUTS applies directly. Constrained parameters
-        (half-normal, negative half-normal, Beta) are mapped to unconstrained space by NumPyro.
-  \item \textbf{Dimension.} The sampler targets $\theta$ ($3 + 201 + 13 = 217$ scalars with the
-        current sizes), one skill per player-match and one performance per player-match.
-        Because $p_i$ are explicit latents (Section~\ref{sec:posterior}), the dimension grows as
-        roughly $2\times$ the number of player-match records.
-  \item \textbf{Scalability.} The model is written with Python loops over dict-based data,
-        so tracing produces one sample site per player-match. This is suitable for small
-        datasets; larger datasets would require vectorized (array-based, \code{plate}/\code{scan})
-        reformulation. This is a consideration, not a decision recorded in the code.
-  \item \textbf{Geometry.} Random-walk skill chains and performance latents with fixed noise
-        often create funnel-like or strongly correlated posteriors; non-centred
-        reparameterization may be needed. Not yet addressed.
+        censored likelihoods are scored by \code{LeftCensoredDistribution} on observed data, so
+        no discrete latent variable needs to be enumerated and NUTS applies directly.
+        Constrained parameters (truncated Normal, half-normal, Beta) are mapped to
+        unconstrained space by NumPyro.
+  \item \textbf{Dimension.} The sampler targets $\theta$ ($(\code{squad\_max}-1) + 201 + 13$
+        scalars, i.e.\ 219 with \code{squad\_max} $=6$), one skill per player-match and one
+        performance per player-match. For the \code{main.py} run ($G=25$, $N=8$) that is
+        $219 + 200 + 200 = 619$ dimensions.
+  \item \textbf{Scalability.} Outcome, kills, deaths, quits and performances are vectorized
+        (Section~\ref{sec:plates}), but \code{P\_s} still unrolls a Python loop with one sample
+        site per player-match, so the traced graph and compile time grow with the data. This is
+        why \code{main.py} uses only 25 matches.
 \end{itemize}
+
+\subsection{Latest simulation result}
+\label{sec:results}
+Full run of \code{main.py} (25 matches, 4 vs 4, 20 players, 500 warm-up $+$ 500 samples
+$\times$ 2 chains, on the GPU, about 30 minutes):
+\begin{itemize}[itemsep=2pt]
+  \item 0.3\% divergent transitions;
+  \item 12 of the 13 scalar parameters in $\theta$ converged ($\hat R \le 1.04$), and the true
+        value of all 13 lies within 2 posterior standard deviations of the posterior mean;
+  \item $\gamma$ did not converge: $\hat R = 1.52$, effective sample size 3.
+\end{itemize}
+The cause of the poor mixing of $\gamma$ is not confirmed. A candidate is a funnel between
+$\gamma$ and the skill steps: in the centred form of~\eqref{eq:snext} the spread of each step
+$s_i^t - s_i^{t-1}$ is set by $\gamma$ (and $\tau$), so small $\gamma$ forces the steps to be
+tightly coupled. The planned non-centred skill steps and/or \code{scan} (Section~\ref{sec:skill})
+are aimed at this.
+
+% ===========================================================================
+\section{Data}
+\label{sec:data}
+
+\paragraph{Validation.} \implemented\ Match data are first held as a list of match dicts sorted by
+time (\code{time}, \code{L}, \code{outcome}, and a list of player dicts with \code{player},
+\code{team}, \code{squad\_size}, \code{timeplayed}, \code{kills}, \code{deaths}, \code{quits}).
+\code{validate\_matches} in \code{data/data\_generator.py} checks them with a pydantic schema
+(required fields only, $L>0$, $t_i>0$, $K_i, D_i\ge0$, $O_g\in\{0,1,2\}$, $Q_i\in\{0,1\}$,
+$k_i\ge1$, both teams present, no player twice in a match, matches sorted by time) before
+\code{run\_nuts} turns them into the arrays of Section~\ref{sec:plates}.
+
+\paragraph{Real data: Deadlock ranked matches.} \planned\ The model is to be fit to ranked
+Deadlock matches (6 vs 6, so $N = 12$) from the public deadlock-api database, table
+\code{match\_player}. \code{data/deadlock.py} already contains the export query (DuckDB, written to
+a parquet file on the \code{D:} drive): ranked matches in game mode \code{Normal} from the last
+30 days, without spectator rows or matches with an error outcome, \code{SELECT DISTINCT},
+ordered by start time, match and team, limited to $500\times12$ rows. It maps the columns as
+\begin{center}\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Model & Query \\
+\midrule
+$\text{time}_g$ & \code{start\_time} \\
+$L_g$ & \code{duration\_s} \\
+$O_g$ & \code{winning\_team} \\
+$i$, $\text{team}_i$ & \code{account\_id}, \code{team} \\
+$K_i$, $D_i$ & \code{kills}, \code{deaths} \\
+$k_i$ & constant 1 \\
+$t_i$ & \code{abandon\_match\_time\_s} if $>0$, else \code{duration\_s} \\
+$Q_i$ & \code{abandon\_match\_time\_s} $> 0$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+These facts about the source table were checked and motivate the query:
+\begin{itemize}[itemsep=1pt]
+  \item \code{party} is NULL for every ranked row, so squad size is set to 1 for everyone;
+  \item \code{abandon\_match\_time\_s} is 0 for players who stayed, so a positive value marks a quit
+        and gives the time played;
+  \item ranked matches have no draws, so $O_g\in\{0,1\}$ in practice;
+  \item in about 15\% of matches every row is exported twice; \code{SELECT DISTINCT} removes the copies;
+  \item about 0.4\% of matches have fewer than 12 players; these are to be dropped, since they do
+        not fit the $(G,N)$ layout.
+\end{itemize}
+Still to do: a data loader that reads the parquet file, drops matches with fewer than 12 players
+(the row limit can also cut the last match short), maps \code{team} and \code{winning\_team} to
+0/1, builds the match dicts or arrays, and fixes the time units. The unit choice matters because
+$t_i$ scales the kill/death means and variances (Section~\ref{sec:kd}) and $\Delta t_i$ scales the
+skill drift $\tau^2\Delta t_i$ (Section~\ref{sec:skill}); the query returns seconds for $L_g$ and
+$t_i$ and a timestamp for $\text{time}_g$, and no unit has been chosen yet.
 
 % ===========================================================================
 \section{Parameter summary}
@@ -527,7 +700,7 @@ Points relevant to the planned implementation, derived from the current code:
 Symbol & Code name & Prior / value (code) & Role \\
 \midrule
 \endhead
-$\mathrm{sqOff}_k$ & \code{squadOffset} & $\N(0, 1^2)$, shape 3 (\code{sigma\_sq}) & squad-size shift, $k=2..4$ ($\mathrm{sqOff}=\sq$) \\
+$\mathrm{sqOff}_k$ & \code{squadOffset} & $\N(0, 1^2)$, shape $\code{squad\_max}-1$ (\code{sigma\_sq}) & squad-size shift, $k=2..\code{squad\_max}$ ($\mathrm{sqOff}=\sq$) \\
 $\sq_1$ & (prepended 0) & fixed $0$ & reference category \\
 $\mathrm{expOff}_j$ & \code{experience}\newline\code{Offset} & $\N(0, 0.1^2)$, shape 201 (\code{miu\_exp}, \code{sigma\_exp}) & skill shift by experience, $j=0..200$ ($\mathrm{expOff}=\ex$) \\
 $w_p^k$ & \code{w\_p\_k} & $\HN(1)$ (\code{scale\_w}) & own perf.\ $\to$ kills \\
@@ -548,11 +721,11 @@ $\beta$ & \code{beta} & fixed $1$ & performance noise std (scale) \\
 $m_0$ & \code{m0} & fixed $1$ (placeholder) & initial skill mean \\
 $v_0$ & \code{v0} & fixed $1$ (placeholder) & initial skill variance \\
 $\sigma_{\text{soft}}$ & \code{SIGMA\_SOFT} & fixed $0.1$ & soft outcome width \\
---- & \code{SQUAD\_MAX} & $4$ & largest squad size \\
+--- & \code{squad\_max} & model input (6 in \code{infer.py}), raised to the data maximum & largest squad size \\
 --- & \code{EXP\_CAP} & $200$ & experience cap \\
 \midrule
-$s_i^t$ & \code{s\_\{i\}\_\{k\}} & Eqs.~\eqref{eq:sinit}--\eqref{eq:snext} & latent skill \\
-$p_i$ & \code{p\_\{g\}\_\{i\}} & Eq.~\eqref{eq:perf} & latent performance \\
+$s_i^t$ & \code{s\_\{i\}\_\{n\}} & Eqs.~\eqref{eq:sinit}--\eqref{eq:snext} & latent skill \\
+$p_i$ & \code{player\_}\newline\code{performance} $(G,N)$ & Eq.~\eqref{eq:perf} & latent performance \\
 \bottomrule
 \end{longtable}
 
@@ -561,22 +734,89 @@ $p_i$ & \code{p\_\{g\}\_\{i\}} & Eq.~\eqref{eq:perf} & latent performance \\
 \label{sec:issues}
 
 \begin{enumerate}[itemsep=2pt]
-  \item \textbf{Implementation scope (brief vs.\ code).} The brief described the performance
-        model, the result likelihoods and the model function as unimplemented; the code
-        contains all of them. Only inference is missing.
-  \item \textbf{Performance scale.} \code{scale = jnp.square(beta)} should be \code{beta}
-        (equal only because $\beta=1$); Section~\ref{sec:param}.
+  \item \textbf{Mixing of $\gamma$.} $\gamma$ did not converge in the latest simulation
+        ($\hat R = 1.52$, effective sample size 3); the cause is not confirmed
+        (Section~\ref{sec:results}). Non-centred skill steps and/or \code{scan} are planned.
+  \item \textbf{Docstring vs.\ code, performance scale.} The math docstring writes
+        \code{jnp.square(beta)}; the code passes \code{beta} (correct for variance $\beta^2$; equal
+        while $\beta=1$); Section~\ref{sec:param}.
   \item \textbf{Hard vs.\ soft outcome.} The brief specifies a deterministic outcome; the code
         implements the probit-smoothed version~\eqref{eq:outcome-soft} with a fixed
         $\sigma_{\text{soft}}=0.1$. The choice of $\sigma_{\text{soft}}$ also sets an effective
         extra noise level in the outcome relative to $\beta=1$.
   \item \textbf{Unused $\ex_0$.} Sampled but never used in the likelihood (Section~\ref{sec:skill}).
+  \item \textbf{Unidentified squad offsets on Deadlock data.} With every squad size equal to 1,
+        all \code{squadOffset} entries are informed by their prior only (Section~\ref{sec:priors}).
+  \item \textbf{Time units.} Not yet chosen for real data (Section~\ref{sec:data}).
   \item \textbf{Placeholders.} $m_0=1$, $v_0=1$ are placeholders; other hyperparameter
         values are uncalibrated defaults.
   \item \textbf{Edge cases.} $\bar p^{\,\text{opp}}_i$ divides by total opponent time played and is
-        undefined for a match with no opponents; the skill transition std is $0$ if
-        $\gamma=0$ and $\Delta t=0$ (a measure-zero event under the prior).
+        undefined for a match with no opponents (rejected by \code{validate\_matches}); the skill
+        transition std is $0$ if $\gamma=0$ and $\Delta t=0$ (a measure-zero event under the prior).
 \end{enumerate}
+
+% ===========================================================================
+\section*{Appendix B: Notes on HMC and MCMC}
+\addcontentsline{toc}{section}{Appendix B: Notes on HMC and MCMC}
+\label{sec:mcmc-notes}
+
+\paragraph{Chains and starting points.}
+\begin{itemize}[itemsep=2pt]
+  \item Each chain is one starting point. With 2 chains, we have 2 starting points.
+  \item A chain takes one step at a time, and the list of points it visits is its samples.
+        The chains run independently of each other.
+  \item The posterior landscape is multidimensional, full of ravines, valleys, saddle points
+        and hills, so a local maximum or minimum is not guaranteed to be the optimum.
+  \item If we start from several points and the chains converge, we can understand the
+        landscape of the distribution in a Lebesgue-like way, giving more weight to
+        high-probability regions.
+\end{itemize}
+
+\paragraph{Wandering.}
+\begin{itemize}[itemsep=2pt]
+  \item A chain keeps wandering. It spends more time in high-density areas, and moves that
+        leave them are rejected more often.
+  \item In many dimensions the chain still wanders, but it prefers to stay in high-density areas.
+\end{itemize}
+
+\paragraph{Convergence.}
+\begin{itemize}[itemsep=2pt]
+  \item Converged does not mean the value stops changing. It means the chains have forgotten
+        where they started and wander over the same region.
+  \item $\hat R$ compares the chains: $\hat R \approx 1.00$ means they agree.
+        The effective sample size $n_{\text{eff}}$ counts how many independent samples the
+        chain is worth, since consecutive samples are correlated.
+  \item Warmup steps tune the step size and are discarded. Thinning keeps every $k$-th sample
+        to save memory.
+  \item If we let a chain run long enough, it is guaranteed to converge in theory. In practice it
+        can take far longer than we can run: $v_k$ barely improved with 3 times the samples.
+  \item If a parameter doesn't converge but its posterior is narrow, we can just use a point
+        estimate (the MAP, or in practice the posterior mean) and note that it didn't converge.
+  \item Example: on Deadlock data $v_k$ has a narrow posterior (about $0.026$--$0.031$), but each
+        chain drifts through it slowly, so the chains disagree ($\hat R = 1.28$).
+\end{itemize}
+
+\paragraph{HMC and NUTS.}
+\begin{itemize}[itemsep=2pt]
+  \item NUTS works like Metropolis--Hastings (one point per chain, one step at a time), but it
+        uses the gradient of the posterior to make long moves that are usually accepted.
+  \item HMC plots the negative log probability of the posterior, $U = -\log p$, so the picture is
+        upside down: the high-density peaks become valleys, and the low-density valleys become
+        hills. That's why the ball rolls into valleys: they are the high-probability areas.
+
+        \begin{center}
+        \begin{tabular}{lll}
+          \toprule
+          & plot of $p$ & plot of $U = -\log p$ (HMC) \\
+          \midrule
+          high density & peak & valley \\
+          low density & valley & hill \\
+          \bottomrule
+        \end{tabular}
+        \end{center}
+  \item Each step gives the ball a random push, so it can roll up out of a valley and explore
+        other areas instead of staying at the bottom.
+\end{itemize}
 
 % ===========================================================================
 \begin{thebibliography}{9}
