@@ -163,10 +163,14 @@ def evaluate(samples, train, test, rank=None, plot_dir=None, name="model"):
   if plot_dir is not None:
     os.makedirs(plot_dir, exist_ok=True)
     fig, ax = plt.subplots(2, 1, figsize=(6, 7), sharex=True, gridspec_kw={"height_ratios": [3, 1]})
-    ok = [k for k in range(10) if (b == k).sum()]
+    ok = [k for k in range(10) if (b == k).sum() >= 10]                     #bins with too few matches only add noise
+    x = np.array([P_A[b == k].mean() for k in ok]); y = np.array([(outcome[b == k] == 0).mean() for k in ok]); n = np.array([(b == k).sum() for k in ok])
     ax[0].plot([0, 1], [0, 1], "k--", lw=1, label="perfect calibration")
-    ax[0].plot([P_A[b == k].mean() for k in ok], [(outcome[b == k] == 0).mean() for k in ok], "o-", label=name)
-    ax[0].set_ylabel("actual team 0 win rate"); ax[0].legend(); ax[0].set_title("Calibration on test")
+    ax[0].errorbar(x, y, yerr=np.sqrt(y * (1 - y) / n), fmt="o", capsize=3, label="test matches (± 1 SE)")
+    for xi, yi, ni in zip(x, y, n):
+      ax[0].annotate(f"n={ni}", (xi, yi), textcoords="offset points", xytext=(6, -10), fontsize=8)
+    ax[0].set_xlim(0.2, 0.8); ax[0].set_ylim(0.2, 0.8)
+    ax[0].set_ylabel("observed team 0 win rate"); ax[0].legend(loc="upper left"); ax[0].set_title("Win probability calibration (bins with 10+ matches)")
     ax[1].hist(P_A, bins=40); ax[1].set_xlabel("predicted P(team 0 wins)"); ax[1].set_ylabel("matches")
     fig.tight_layout(); fig.savefig(f"{plot_dir}/{name}_calibration.png", dpi=120); plt.close(fig)
 
@@ -192,21 +196,27 @@ def evaluate(samples, train, test, rank=None, plot_dir=None, name="model"):
       ax.set_xlabel("Deadlock rank"); ax.set_ylabel("posterior mean skill"); ax.legend()
       ax.set_title(f"Skill vs rank (Spearman {rho_all:.2f}, 5+ games {rho_5:.2f})")
       fig.tight_layout(); fig.savefig(f"{plot_dir}/{name}_skill_vs_rank.png", dpi=120); plt.close(fig)
-    fig, ax = plt.subplots(2, 3, figsize=(16, 8.5))
-    labels = [c[0] for c in cal["exp"]]
-    ax[0, 0].plot(labels, [c[1] for c in cal["exp"]], "o-", label="predicted"); ax[0, 0].plot(labels, [c[2] for c in cal["exp"]], "s--", label="actual")
-    ax[0, 0].set_xlabel("train games"); ax[0, 0].set_ylabel("win rate"); ax[0, 0].set_title("Win rate by experience"); ax[0, 0].legend()
-    ax[1, 0].plot(labels, [c[3] for c in cal["exp"]], "o-", label="predicted"); ax[1, 0].plot(labels, [c[4] for c in cal["exp"]], "s--", label="actual")
-    ax[1, 0].set_xlabel("train games"); ax[1, 0].set_ylabel("quit rate"); ax[1, 0].set_title("Quit rate by experience"); ax[1, 0].legend()
-    for a, stat in zip((ax[0, 1], ax[1, 1]), ("kills", "deaths")):
+    fig, ax = plt.subplots(1, 3, figsize=(15, 4.2))                         #main: kills/deaths by previous rate, kills by match length
+    for a, stat in zip(ax[:2], ("kills", "deaths")):
       c = cal["rate"][stat]
-      a.plot([x[0] for x in c], [x[1] for x in c], "o-", label="predicted"); a.plot([x[0] for x in c], [x[2] for x in c], "s--", label="actual")
+      a.plot([x[0] for x in c], [x[1] for x in c], "o-", label="predicted"); a.plot([x[0] for x in c], [x[2] for x in c], "s--", label="observed")
       a.set_xlabel(f"previous {stat} per minute (train)"); a.set_ylabel(f"{stat} per game"); a.set_title(f"{stat.capitalize()} by previous {stat} rate"); a.legend()
-    for a, stat, j in ((ax[0, 2], "kills", 1), (ax[1, 2], "deaths", 5)):
-      x = [c[0] for c in cal["len"]]
-      a.plot(x, [c[j] for c in cal["len"]], "o-", color="C0", label="mean predicted"); a.plot(x, [c[j + 1] for c in cal["len"]], "s--", color="C0", label="mean actual")
-      a.plot(x, [c[j + 2] for c in cal["len"]], "o-", color="C1", label="variance predicted"); a.plot(x, [c[j + 3] for c in cal["len"]], "s--", color="C1", label="variance actual")
-      a.set_xlabel("match length L"); a.set_title(f"{stat.capitalize()} by match length"); a.legend()
-    fig.tight_layout(); fig.savefig(f"{plot_dir}/{name}_paper_calibration.png", dpi=120); plt.close(fig)
+    x = [c[0] for c in cal["len"]]
+    ax[2].plot(x, [c[1] for c in cal["len"]], "o-", color="C0", label="mean predicted"); ax[2].plot(x, [c[2] for c in cal["len"]], "s--", color="C0", label="mean observed")
+    ax[2].plot(x, [c[3] for c in cal["len"]], "o-", color="C1", label="variance predicted"); ax[2].plot(x, [c[4] for c in cal["len"]], "s--", color="C1", label="variance observed")
+    ax[2].set_xlabel("match length (minutes)"); ax[2].set_title("Kills by match length"); ax[2].legend()
+    fig.tight_layout(); fig.savefig(f"{plot_dir}/{name}_paper_calibration.png", dpi=150); plt.close(fig)
+
+    fig, ax = plt.subplots(1, 3, figsize=(15, 4.2))                         #appendix: win and quit rate by experience, deaths by match length
+    labels = [c[0] for c in cal["exp"]]
+    for a, i, what in ((ax[0], 1, "win rate"), (ax[1], 3, "quit rate")):
+      a.plot(labels, [c[i] for c in cal["exp"]], "o-", label="predicted"); a.plot(labels, [c[i + 1] for c in cal["exp"]], "s--", label="observed")
+      a.set_xlabel("train games"); a.set_ylabel(what); a.set_title(f"{what.capitalize()} by experience"); a.legend()
+    ax[0].set_ylim(0.4, 0.6)
+    x = [c[0] for c in cal["len"]]
+    ax[2].plot(x, [c[5] for c in cal["len"]], "o-", color="C0", label="mean predicted"); ax[2].plot(x, [c[6] for c in cal["len"]], "s--", color="C0", label="mean observed")
+    ax[2].plot(x, [c[7] for c in cal["len"]], "o-", color="C1", label="variance predicted"); ax[2].plot(x, [c[8] for c in cal["len"]], "s--", color="C1", label="variance observed")
+    ax[2].set_xlabel("match length (minutes)"); ax[2].set_title("Deaths by match length"); ax[2].legend()
+    fig.tight_layout(); fig.savefig(f"{plot_dir}/{name}_paper_calibration_extra.png", dpi=150); plt.close(fig)
     print(f"\nplots written to {plot_dir}/{name}_*.png")
   return P_A, P_B
