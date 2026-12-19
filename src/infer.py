@@ -190,7 +190,7 @@ class InferTrueSkill2():
                   extra_fields = ("diverging",))
     return self.mcmc
   
-  def run_svi(self, data, num_steps = 5000, num_samples = 1000, lr = 0.01, seed = 23):
+  def run_svi(self, data, num_steps = 25000, num_samples = 1000, lr = 0.01, seed = 23):
     player = np.asarray(data['player'])
     squad_size = np.asarray(data['squad_size'])
     team = jnp.asarray(data['team'])

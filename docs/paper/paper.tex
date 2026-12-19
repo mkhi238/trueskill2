@@ -41,7 +41,7 @@ across experience and past-performance groups, their uncertainty shrinks with ga
 the in-game rank. I also report what went wrong along the way, since each failure taught me something about the
 model: learning the initial skill mean splits NUTS chains between two explanations of the data, a fixed
 performance noise flattens the skills, one skill per player cannot explain both kills and deaths in this game, and
-the variational fit collapses every skill to the same value unless it is started in the right place.
+the variational fit looks collapsed after 5,000 optimization steps but reaches the NUTS answer after 20,000.
 \end{abstract}
 
 % ===========================================================================
@@ -67,7 +67,7 @@ I fit the model to ranked matches of \textbf{Deadlock}, a 6v6 game by Valve, pul
 a single 6\,GB GPU (3,735 matches, 27,095 players and about 640,000 latent variables); an evaluation that goes beyond
 win prediction, following the calibration checks of \citet{minka2018}; and an account of four problems I hit and
 their causes: a two-mode posterior when the initial skill mean is learned, the cost of fixing the performance noise,
-the limit of one skill per player, and the collapse of the variational fit.
+the limit of one skill per player, and the slow convergence of the variational fit.
 
 % ===========================================================================
 \section{Model}
@@ -237,7 +237,8 @@ as close as it can get to the posterior. The loss that SVI reports is the negati
 between variables, for example between a player's skills and $v_0$. \textbf{AutoLowRankMultivariateNormal} of rank
 10 adds 10 shared directions of correlation. A full-covariance guide (AutoMultivariateNormal) would need a
 $640{,}000 \times 640{,}000$ covariance matrix, about 1.6\,TB in 32-bit floats, far more than one GPU holds. Both guides are
-trained with Adam (learning rate 0.01) for 5,000 steps, which takes about 3 to 4 minutes.
+trained with Adam (learning rate 0.01), started from the prior means (\texttt{init\_to\_mean}), for 25,000 steps,
+which takes about 4 minutes.
 
 \subsection{Evaluation protocol}
 
@@ -340,8 +341,9 @@ Always 50/50 & -- & 0.693 & -- & 0.693 \\
 Valve rank & 0.534 & 0.692 & -- & -- \\
 NUTS, $\beta = 1$ fixed & 0.512 & 0.697 & 0.533 & 0.690 \\
 NUTS, $\beta$ learned (final) & 0.565 & 0.679 & 0.605 & 0.668 \\
-SVI, AutoNormal, default start & 0.546 & 0.693 & 0.549 & 0.691 \\
-SVI, AutoNormal, started from NUTS & 0.560 & 0.680 & 0.605 & 0.672 \\
+SVI, AutoNormal, 5,000 steps & 0.546 & 0.693 & 0.549 & 0.691 \\
+SVI, AutoNormal, 20,000 steps & 0.560 & 0.681 & 0.621 & 0.671 \\
+SVI, low-rank, 25,000 steps & 0.562 & 0.680 & 0.605 & 0.671 \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -410,14 +412,17 @@ the observed variance only rises from 12.9 to 16.3. I discuss both below.
 \subsection{SVI}
 \label{sec:res-svi}
 
-With the default start (\texttt{init\_to\_mean}), the AutoNormal guide drives $v_0$ to about 0 and $\gamma$ to about
-0.003, so every player ends up with the same skill. Its test log-loss is 0.693 and its accuracy 0.546, no better than
-a coin flip (Table~\ref{tab:win}), and its final loss (negative ELBO) is 234,700. The rank-10 low-rank guide
-collapses in the same way (loss 253,433), and so do both guides started from a prior draw
-(\texttt{init\_to\_sample}). Started from the NUTS posterior means, the AutoNormal guide stays near the NUTS answer:
-$v_0 = 0.063$, a test log-loss of 0.680 (0.672 on the 6+ known matches) and a loss of 228,210, lower than the
-collapsed run. The low-rank guide started the same way reaches a loss of 247,558 with similar test scores. Each fit
-takes 3 to 4 minutes, against 2 hours 39 minutes for NUTS. Section~\ref{sec:disc} traces how the collapse happens.
+After 20,000 steps the AutoNormal guide reaches the NUTS answer: $v_0 = 0.064$, $\beta = 0.59$ and own performance
+$\to$ kills $= 0.179$, against 0.084, 0.51 and 0.192 for NUTS, with a final loss (negative ELBO) of 228,165. Its test
+log-loss is 0.681 (0.671 on the 6+ known matches), the same as NUTS within one standard error (Table~\ref{tab:win}),
+The rank-10 low-rank guide, run for 25,000 steps, gives the same answer ($v_0 = 0.061$, $\beta = 0.59$, own
+performance $\to$ kills $= 0.178$, test log-loss 0.680) in 4 minutes, against 2 hours 39 minutes for NUTS. The
+answer does not depend on the start: AutoNormal started from a prior draw (\texttt{init\_to\_sample}) or with
+another random seed reaches the same loss within 20 units. Stopped at 5,000 steps, the same fits look collapsed:
+$v_0$ is close to 0, every player has nearly the same skill, the test log-loss is 0.693 (a coin flip) and the
+AutoNormal loss is 234,450. Starting from the
+original model, with $v_0$ and $\beta$ held at 1 for the first 5,000 steps and then learned, does not help: after
+10,000 steps in total its test log-loss is still 0.70 to 0.72.
 
 % ===========================================================================
 \section{Discussion}
@@ -462,16 +467,17 @@ gap between chains. The chains have therefore settled into two slightly differen
 and $v_k$, whose posterior is very narrow, is where this shows. No other parameter is affected. Since its posterior is narrow, I report $v_k$ by its posterior
 mean, 0.035, and note that it has not converged.
 
-\subsection{SVI collapse}
+\subsection{SVI convergence}
 
-The collapsed SVI fits of Section~\ref{sec:res-svi} are not what the ELBO prefers, since started from the NUTS answer
-both guides reach a better ELBO. Tracing the optimization shows how the collapse happens. Both default starts take the
-kill and death weights from their priors, either the prior mean (0.8) or a prior draw (2.19 in the run I traced),
-against 0.19 in the NUTS posterior. With weights that large, any variation in performance throws the kills far off,
-so the 44,820 performances and $\beta$ shrink first ($\beta$ falls from 1.26 to 0.10 and the spread of performances
-from 1.6 to 0.06), and the variation in kills is handed to the noise term ($v_k$ rises to 0.46). Once performances are
-constant, skills have nothing to explain, and $v_0$ and $\gamma$ follow them to zero. Holding $\beta$ at 1 does not
-prevent it. I have not yet found a default start that avoids the collapse.
+The 5,000-step SVI fit is not a separate solution but an unfinished one, and the trace of the 20,000-step fit shows
+why it takes so long. The default start puts the kill and death weights at their prior mean, 0.8, against 0.18 in the
+posterior. With weights that large, any variation in performance throws the kills far off, so the performances shrink
+first (their spread falls to about 0.08 and $\beta$ to 0.11 within 500 steps), the variation in kills goes to the
+noise term ($v_k$ rises to 0.33), and $v_0$ falls to almost 0, since the skills have nothing left to explain. The
+weights then shrink slowly, to 0.33 by step 5,000. Once they are close to the posterior value, the performances spread
+out again ($\beta$ grows back to 0.6 by step 8,000), and the spread of skills first appears in the drift $\gamma$
+(0.08) and then, around step 11,000, moves into the initial spread $v_0$, after which the fit stays at the NUTS answer.
+Started from the NUTS posterior means, the same guide reaches the same loss within 5,000 steps.
 
 \subsection{Limitations}
 
@@ -484,7 +490,7 @@ standard errors. I fit once and predict the next 2.4 hours, whereas a rating sys
 match. NUTS takes 2.7 hours on 3,735 matches and is limited by the 6\,GB of GPU memory, so the draws had to be thinned
 and a larger dataset would need a cluster. The kill and death weights have priors on a per-minute scale that are too
 wide for this data: drawing kills from the prior gives a 90\% range of 0 to 97 kills per match, against 1 to 13 in the
-data, which NUTS does not mind but which is part of why SVI starts badly. Finally, all results are for one game.
+data, which NUTS does not mind but which is why SVI needs so many steps. Finally, all results are for one game.
 
 % ===========================================================================
 \section{Conclusion}
@@ -497,7 +503,7 @@ failure. The skills themselves are informative: they predict kills and deaths be
 calibrated across groups, their uncertainty shrinks with games played, and they agree with the in-game rank. Getting
 there required fixing the initial skill mean and learning the performance noise, and it showed that one skill per
 player cannot capture both how often a Deadlock player kills and how often they die. Variational inference reaches
-the same answer only from a good start. The natural next steps are a second per-player trait for deaths, squad
+the same answer in 4 minutes, but only after about 20,000 steps; at 5,000 it looks collapsed. The natural next steps are a second per-player trait for deaths, squad
 data, an online evaluation, and a second game such as chess, where the outcome is the only result and the matches
 are not balanced by a matchmaker.
 
