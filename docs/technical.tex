@@ -716,10 +716,10 @@ $p_r$ & \code{p\_r} & $\Beta(1, 1)$ (\code{a\_r}, \code{b\_r}) & performance-rel
 $\gamma$ & \code{gamma} & $\HN(0.1)$ (\code{scale\_gamma}) & skill drift std per match \\
 $\tau$ & \code{tau} & $\HN(0.05)$ (\code{scale\_tau}) & skill drift std per unit time \\
 $\varepsilon$ & \code{eps} & $\HN(0.5)$ (\code{scale\_eps}) & draw margin \\
+$\beta$ & \code{beta} & $\HN(1)$ (\code{scale\_beta}) & performance noise std \\
+$v_0$ & \code{v0} & $\HN(1)$ (\code{scale\_v0}) & initial skill variance \\
 \midrule
-$\beta$ & \code{beta} & fixed $1$ & performance noise std (scale) \\
-$m_0$ & \code{m0} & fixed $1$ (placeholder) & initial skill mean \\
-$v_0$ & \code{v0} & fixed $1$ (placeholder) & initial skill variance \\
+$m_0$ & \code{m0} & fixed $1$ & initial skill mean (anchors location and scale) \\
 $\sigma_{\text{soft}}$ & \code{SIGMA\_SOFT} & fixed $0.1$ & soft outcome width \\
 --- & \code{squad\_max} & model input (6 in \code{infer.py}), raised to the data maximum & largest squad size \\
 --- & \code{EXP\_CAP} & $200$ & experience cap \\
