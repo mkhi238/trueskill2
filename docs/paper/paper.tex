@@ -63,17 +63,11 @@ $\theta$ has a prior, and the skills, the per-game performances and $\theta$ are
 \citep{hoffman2014}. I then ask how close a cheaper variational fit gets to that answer.
 
 I fit the model to ranked matches of \textbf{Deadlock}, a 6v6 game by Valve, pulled from the public Deadlock API
-\citep{deadlockapi}. My contributions are:
-\begin{itemize}[leftmargin=1.5em,itemsep=1pt]
-  \item A vectorized NumPyro implementation of TrueSkill2 that NUTS can sample on a single 6\,GB GPU, for 3,735
-        matches, 27,095 players and about 640,000 latent variables.
-  \item An evaluation that goes beyond win prediction, following the calibration checks of \citet{minka2018}:
-        kills and deaths against baselines, calibration by experience and past performance, and agreement with the
-        in-game rank.
-  \item An account of four problems I hit and their causes: a two-mode posterior when the initial skill mean is
-        learned, the cost of fixing the performance noise, the limit of one skill per player, and the collapse of
-        the variational fit.
-\end{itemize}
+\citep{deadlockapi}. My contributions are a vectorized NumPyro implementation of TrueSkill2 that NUTS can sample on
+a single 6\,GB GPU (3,735 matches, 27,095 players and about 640,000 latent variables); an evaluation that goes beyond
+win prediction, following the calibration checks of \citet{minka2018}; and an account of four problems I hit and
+their causes: a two-mode posterior when the initial skill mean is learned, the cost of fixing the performance noise,
+the limit of one skill per player, and the collapse of the variational fit.
 
 % ===========================================================================
 \section{Model}
@@ -90,12 +84,10 @@ expectation propagation \citep{minka2001}. The update runs once per match, in ti
 online filter. TrueSkill Through Time \citep{dangauthier2008} later smoothed these estimates forward and backward
 over a player's whole history.
 
-\textbf{TrueSkill2} \citep{minka2018} keeps this skeleton but changes what the model sees. Skill drifts between
-games by an amount that grows with time since the last game, and shifts with the number of games played (an
-\textbf{experience offset}). Performance shifts with squad size. The likelihood scores kills, deaths and quits, not
-only the outcome, so two teammates with very different games are no longer updated by the same amount. The skills are
-again inferred with EP, and the roughly 20 global parameters are fitted as point estimates by maximizing the
-EP approximation to the likelihood.
+\textbf{TrueSkill2} \citep{minka2018} keeps this skeleton but also scores kills, deaths and quits, so two teammates
+with very different games are no longer updated by the same amount, and adds skill drift over time, an experience
+offset and a squad offset. The skills are again inferred with EP, and the global parameters are fitted as point
+estimates.
 
 \subsection{My model}
 
@@ -141,12 +133,11 @@ to the gap:
 \end{equation}
 Kills and deaths accumulate at a rate set by the player's own performance and the opponent performance, and are
 censored at zero since a count cannot be negative:
-\begin{equation}
-  K_i = \max(0, K_i^*), \quad K_i^* \sim \N\!\big((w^k_p p_i + w^k_o \popp)\,\tplay,\; v_k \tplay\big),
-  \label{eq:kills}
-\end{equation}
-and the same for deaths $D_i$ with $(w^d_p, w^d_o, v_d)$. \eqnref{eq:kills}: both the mean and the variance of a
-player's kills grow with the time they played; a zero count is scored by the probability that the latent count is
+\begin{align}
+  K_i &= \max(0, K_i^*), & K_i^* &\sim \N\!\big((w^k_p p_i + w^k_o \popp)\,\tplay,\; v_k \tplay\big), \label{eq:kills}\\
+  D_i &= \max(0, D_i^*), & D_i^* &\sim \N\!\big((w^d_p p_i + w^d_o \popp)\,\tplay,\; v_d \tplay\big). \label{eq:deaths}
+\end{align}
+\eqnref{eq:kills}--\eqnref{eq:deaths}: both the mean and the variance of a player's kills and deaths grow with the time they played; a zero count is scored by the probability that the latent count is
 at or below zero. Finally, a player quits either for an unrelated reason (probability $p_u$) or because they are
 doing badly, i.e.\ their relative performance $p_i - \popp$ falls below a noisy threshold $m_q + \eta$,
 $\eta \sim \N(0, v_q)$, and they then act on it with probability $p_r$:
@@ -163,6 +154,26 @@ experience and squad offsets are Gaussian. Three quantities are fixed: $m_0 = 1$
 baseline) and $\sigma_{\mathrm{soft}} = 0.1$. Fixing $m_0$ removes the shift of all skills that the outcome cannot
 see, and, because the kill and death means have no intercept, it also sets the scale, which is why $\beta$ and
 $v_0$ can be learned here even though both TrueSkill2 and my own first version fixed them (Section~\ref{sec:disc}).
+
+\textbf{Full model.} Substituting each factor into \textbf{Eq.~(\ref{eq:joint})}, and keeping the performances as latent variables,
+gives the joint density that NUTS samples:
+\begin{equation}
+\begin{aligned}
+  p(\bm{s}, \bm{p}, \theta \mid \bm{r}, \bm{c}) \propto{}&
+  \prod_k P(\theta_k)
+  \prod_i \Big[ \N(s_i^0;\, m_0, v_0) \\
+  &\qquad \prod_{t > 0} \N\big(s_i^t;\ s_i^{t^-} + \ex_{\min(n_i,200)},\ \gamma^2 + \tau^2 \Delta t_i\big) \Big] \\
+  &\times \prod_g \Big[ \mathrm{Cat}\big(O_g;\ \pi_A, \pi_B, \pi_{\mathrm{draw}}\big)
+  \prod_{i \in g} \N\big(p_i;\ s_i^{t_g} + \sq_{k_i},\ \beta^2\big) \\
+  &\qquad P(K_i)\, P(D_i)
+  q_i^{Q_i}(1 - q_i)^{1 - Q_i} \Big]
+\end{aligned}
+\label{eq:full}
+\end{equation}
+\textbf{Eq.~(\ref{eq:full})}: every term is a closed-form function of $(\bm{s}, \bm{p}, \theta)$ and the data, so
+the unnormalized density can be evaluated and differentiated directly. The posterior of interest,
+$p(\bm{s}, \theta \mid \bm{r}, \bm{c})$ in \textbf{Eq.~(\ref{eq:joint})}, is its marginal over $\bm{p}$, obtained by
+ignoring the sampled performances.
 
 \subsection{Related work}
 
@@ -181,22 +192,33 @@ programming language \citep{phan2019}.
 
 \subsection{NUTS}
 
-NUTS \citep{hoffman2014} is Hamiltonian Monte Carlo with an adaptive path length. It treats the negative log
-posterior as a landscape and moves a particle across it, so it can take long steps through the many correlated
-latent variables of this model, where a random-walk sampler would barely move. My model has one skill per player
+NUTS \citep{hoffman2014} works like Metropolis--Hastings: each chain is one starting point, it takes one step at a
+time, and the list of points it visits is its samples. The difference is that it uses the gradient of the posterior
+to make long moves that are usually accepted. Hamiltonian Monte Carlo plots the negative log probability of the
+posterior, $U = -\log p$, so the picture is upside down: the high-density peaks become valleys and the low-density
+regions become hills, which is why the ball rolls into the valleys, since they are the high-probability areas. Each
+step gives the ball a random push, so it can roll up out of a valley and explore other areas instead of staying at
+the bottom. The posterior landscape is multidimensional, full of ravines, valleys, saddle points and hills, so a
+local maximum is not guaranteed to be the optimum; if I start several chains from different points and they
+converge, I can understand the landscape of the distribution in a Lebesgue-like way, giving more weight to
+high-probability regions. A chain keeps wandering, but it spends more time in high-density areas. Converged does
+not mean the value stops changing; it means the chains have forgotten where they started and wander over the same
+region. If a chain runs long enough it is guaranteed to converge in theory, but in practice it can take far longer
+than I can run (Section~\ref{sec:disc}).
+
+My model has one skill per player
 per game, one performance per player per game and 221 entries of $\theta$; for the training set below that is about
-640,000 latent variables. Three implementation choices made this fit on one RTX 2060 (6\,GB):
-\begin{enumerate}[leftmargin=1.5em,itemsep=1pt]
-  \item \textbf{Vectorized plates.} The results likelihood is computed for all $G \times 12$ player slots at once.
-  \item \textbf{A scan over each player's history.} The skill chain of \eqnref{eq:skill} is laid out as a
-        (players $\times$ games-per-player) array and stepped with \texttt{scan}, one game at a time for all players.
-  \item \textbf{Non-centred skills.} I sample $s_i^0 = m_0 + \sqrt{v_0}\, z_i$ and each step as
-        $s_i^t = s_i^{t^-} + \ex + \sqrt{\gamma^2 + \tau^2 \Delta t}\, z_i^t$ with $z \sim \N(0, 1)$
-        \citep{papaspiliopoulos2007}, which removes the funnel between the skills and their variances.
-\end{enumerate}
-I run 2 chains of 500 warmup and 10,000 sampling iterations, keep every 60th draw (332 draws in total; thinning is
-needed only to fit the draws in GPU memory), and check convergence with $\hat R$ \citep{gelman1992} and the
-effective sample size $n_{\mathrm{eff}}$. The run takes 2 hours 39 minutes.
+640,000 latent variables. Three implementation choices made this fit on one RTX 2060 (6\,GB). First, the results likelihood is computed for all
+$G \times 12$ player slots at once. Second, the skill chain of \eqnref{eq:skill} is laid out as a (players $\times$
+games-per-player) array and stepped with \texttt{scan}, one game at a time for all players. Third, the skills are
+non-centred \citep{papaspiliopoulos2007}: I sample standard normal steps $z \sim \N(0, 1)$ and build the skills from
+them, $s_i^0 = m_0 + \sqrt{v_0}\, z_i^0$ and each later skill as the previous one plus the experience offset plus
+$\sqrt{\gamma^2 + \tau^2 \Delta t_i}\, z_i^t$, which removes the funnel between the skills and their variances.
+I run 2 chains of 500 warmup and 10,000 sampling iterations. The warmup steps tune the step size and are
+discarded, and I keep every 60th draw (332 draws in total), since thinning saves memory and the draws otherwise do
+not fit on the GPU. I check convergence with $\hat R$ \citep{gelman1992}, which compares the chains
+($\hat R \approx 1.00$ means they agree), and the effective sample size $n_{\mathrm{eff}}$, which counts how many
+independent samples a chain is worth, since consecutive samples are correlated. The run takes 2 hours 39 minutes.
 
 \subsection{Stochastic variational inference}
 
@@ -210,9 +232,12 @@ $q_\phi$ (the \textbf{guide}) and maximizes the evidence lower bound,
   \label{eq:elbo}
 \end{equation}
 \eqnref{eq:elbo}: since $\log p(r \mid c)$ does not depend on $\phi$, maximizing the ELBO is the same as moving $q$
-as close as it can get to the posterior. I try two guides: \textbf{AutoNormal}, an independent Gaussian for every
-latent variable (mean field), and \textbf{AutoLowRankMultivariateNormal} of rank 10, which adds 10 shared directions
-of correlation. Both are trained with Adam (learning rate 0.01) for 5,000 steps, which takes about 3 to 4 minutes.
+as close as it can get to the posterior. The loss that SVI reports is the negative ELBO. I try two guides.
+\textbf{AutoNormal} gives every latent variable its own independent Gaussian, so it cannot represent correlation
+between variables, for example between a player's skills and $v_0$. \textbf{AutoLowRankMultivariateNormal} of rank
+10 adds 10 shared directions of correlation. A full-covariance guide (AutoMultivariateNormal) would need a
+$640{,}000 \times 640{,}000$ covariance matrix, about 1.6\,TB in 32-bit floats, far more than one GPU holds. Both guides are
+trained with Adam (learning rate 0.01) for 5,000 steps, which takes about 3 to 4 minutes.
 
 \subsection{Evaluation protocol}
 
@@ -357,30 +382,25 @@ rate and deaths by match length are in Figure~\ref{fig:calib-extra}.}
 
 \begin{figure}[t]
 \centering
-\includegraphics[width=0.45\linewidth]{figs/nuts_long_calibration.png}
-\caption{Win probability calibration on the 416 test matches. Top: matches are binned by predicted $P(\text{team 0
+\includegraphics[width=\linewidth]{figs/nuts_long_calibration.png}
+\caption{Win probability calibration on the 416 test matches. Left: matches are binned by predicted $P(\text{team 0
 wins})$ in steps of 0.1; each point is the mean prediction against the observed team 0 win rate in that bin, with
-$\pm 1$ standard error and the number of matches; bins with fewer than 10 matches are left out. Bottom: histogram of
+$\pm 1$ standard error and the number of matches; bins with fewer than 10 matches are left out. Right: histogram of
 the predictions.}
 \label{fig:win}
 \end{figure}
 
 \textbf{Kills, deaths and rank.} Three results show that the skills are more than noise around the matchmaker's
-balance.
-\begin{itemize}[leftmargin=1.5em,itemsep=1pt]
-  \item \textbf{Kills and deaths.} Predicted from the pre-match skill, the model's expected kills have a mean squared
-        error of 13.34 against 15.33 for each player's own training rate and 13.78 for the overall rate, and its
-        deaths 8.45 against 9.62 and 8.65; it is the only predictor that beats both baselines on both counts (Figure~\ref{fig:kd}).
-  \item \textbf{Calibration across groups} (Figure~\ref{fig:calib}). Predicted kills follow the player's past kill
-        rate closely (4.8 to 7.4 predicted against 4.7 to 7.2 observed, from the lowest to the highest fifth). The
-        win rate by experience group is in Appendix~\ref{app:figs}; it is close to 0.5 by construction, since every
-        test match has six winners and six losers.
-  \item \textbf{Uncertainty and rank.} The posterior standard deviation of a player's skill falls from 0.25 for
-        players with one training match to 0.18 for players with ten or more, and the posterior mean skill of
-        players with five or more matches has a Spearman correlation of 0.27 with their in-game rank
-        (across all players it is 0.08, since the 18,993 players seen once keep skills close to the prior;
-        Figures~\ref{fig:rank} and~\ref{fig:spread}).
-\end{itemize}
+balance. Predicted from the pre-match skill, the model's expected kills have a mean squared error of 13.34 against
+15.33 for each player's own training rate and 13.78 for the overall rate, and its deaths 8.45 against 9.62 and 8.65;
+it is the only predictor that beats both baselines on both counts (Figure~\ref{fig:kd}). Predicted kills also follow
+the player's past kill rate closely, 4.8 to 7.4 predicted against 4.7 to 7.2 observed from the lowest to the highest
+fifth (Figure~\ref{fig:calib}); the win rate by experience group, which is close to 0.5 by construction since every
+test match has six winners and six losers, is in Appendix~\ref{app:figs}. Finally, the posterior standard deviation of
+a player's skill falls from 0.25 for players with one training match to 0.18 for players with ten or more, and the
+posterior mean skill of players with five or more matches has a Spearman correlation of 0.27 with their in-game rank
+(0.08 across all players, since the 18,993 players seen once keep skills close to the prior; Figures~\ref{fig:rank}
+and~\ref{fig:spread}).
 
 \textbf{Deaths and kill variance.} \emph{Deaths ignore the player}: the predicted deaths are almost flat (5.85 to 5.93) across fifths of past death rate,
 while the observed deaths rise from 4.9 to 6.9. \emph{Variance grows too fast with match length}: the model
@@ -410,7 +430,7 @@ settled at $m_0 = +1.94$, where a player's performance explains their kills, and
 performance is negative and explains their deaths instead (own performance $\to$ deaths $= -0.07$). Both are ways
 to read the data, but they are not equally good: the second fits the training kills and deaths about 22,600
 log-likelihood units worse, and predicts test outcomes worse than a coin flip (log-loss 0.846). A chain cannot cross
-from one to the other, so averaging them gives a meaningless posterior ($\hat R = 175$ for $m_0$). Fixing $m_0 = 1$
+from one to the other, so averaging the two chains gives a meaningless posterior, with $\hat R = 175$ for $m_0$. Fixing $m_0 = 1$
 keeps performances positive, which only the first reading allows, and both chains then agree.
 
 \textbf{Performance noise $\beta$.} TrueSkill2 fixes $\beta = 1$ to set the scale of skill. In my model the scale
@@ -439,44 +459,32 @@ Running NUTS twenty times longer raised the $n_{\mathrm{eff}}$ of $v_k$ only fro
 the two chains settle 2\% apart (0.0349 and 0.0357). $v_k$ is a direct readout of how tightly the 44,820 performances
 fit the kills: recomputing it from each draw's kill residuals reproduces it with correlation 0.98, and with the same
 gap between chains. The chains have therefore settled into two slightly different overall fits of the performances,
-and $v_k$, whose posterior is very narrow, is where this shows. No other parameter is affected.
+and $v_k$, whose posterior is very narrow, is where this shows. No other parameter is affected. Since its posterior is narrow, I report $v_k$ by its posterior
+mean, 0.035, and note that it has not converged.
 
 \subsection{SVI collapse}
 
-With the default initialization, SVI drives $v_0$ and $\gamma$ to zero:
-every player gets the same skill, and every prediction falls between 0.48 and 0.51 (Table~\ref{tab:win}). A rank-10
-low-rank guide collapses in the same way. This is not what the ELBO prefers: started from the NUTS posterior means,
-both guides stay near the NUTS answer ($v_0 = 0.06$, log-loss 0.680) and reach a \emph{better} ELBO than the
-collapsed run (a loss of 228,210 against 234,700 for AutoNormal). Tracing the optimization shows how the collapse
-happens. Both default starts take the kill and death weights from
-their priors, either the prior mean (0.8) or a prior draw (2.19 in the run I traced), against 0.19 in the NUTS
-posterior. With weights that large, any variation in performance throws the kills far off, so the
-fast-moving parts of the fit, the 44,820 performances and $\beta$, shrink first: $\beta$ falls from 1.26 to 0.10 and
-the spread of performances from 1.6 to 0.06, and the variation in kills is handed to the noise term ($v_k$ rises to
-0.46, thirteen times the NUTS value). Once performances are constant, skills have nothing to explain, and $v_0$ and
-$\gamma$ follow them to zero. The weights shrink too slowly to undo this within 5,000 steps. Holding $\beta$ at 1 does not prevent it:
-the performances still flatten (their spread falls to 0.29) and $v_0$ still reaches 0.0002. I have not yet found a
-default start that avoids the collapse; for now, SVI is reliable here only when it is started from a good answer,
-which in my case came from NUTS.
+The collapsed SVI fits of Section~\ref{sec:res-svi} are not what the ELBO prefers, since started from the NUTS answer
+both guides reach a better ELBO. Tracing the optimization shows how the collapse happens. Both default starts take the
+kill and death weights from their priors, either the prior mean (0.8) or a prior draw (2.19 in the run I traced),
+against 0.19 in the NUTS posterior. With weights that large, any variation in performance throws the kills far off,
+so the 44,820 performances and $\beta$ shrink first ($\beta$ falls from 1.26 to 0.10 and the spread of performances
+from 1.6 to 0.06), and the variation in kills is handed to the noise term ($v_k$ rises to 0.46). Once performances are
+constant, skills have nothing to explain, and $v_0$ and $\gamma$ follow them to zero. Holding $\beta$ at 1 does not
+prevent it. I have not yet found a default start that avoids the collapse.
 
 \subsection{Limitations}
-\begin{itemize}[leftmargin=1.5em,itemsep=1pt]
-  \item \textbf{No squad information.} The API does not report parties, so every player is treated as solo and the
-        squad offsets, one of TrueSkill2's main additions, are untested here.
-  \item \textbf{A short, filtered sample.} The data covers two weeks from ten export files, and is filtered to
-        matches with at least one player with ten or more matches. Most players are still seen only once, so most
-        skills are close to the prior, and the filter may favour more active players.
-  \item \textbf{A small test set.} 416 test matches give standard errors of about $\pm 0.024$ in accuracy and
-        $\pm 0.009$ in log-loss, so the differences in Table~\ref{tab:win} are within one to two standard errors.
-  \item \textbf{A static fit.} I fit once and predict the next 2.4 hours; a rating system in production updates after
-        every match, and I have not evaluated the model online.
-  \item \textbf{Scale.} NUTS takes 2.7 hours on 3,735 matches and is limited by the 6\,GB of GPU memory; the sample
-        draws had to be thinned to fit, and a larger dataset would need a larger GPU or a cluster.
-  \item \textbf{Priors set by hand.} The kill and death weights have priors on a per-minute scale that are too wide for
-        this data: drawing kills from the prior gives a 90\% range of 0 to 97 kills per match, against 1 to 13 in the
-        data. NUTS is insensitive to this, but it is part of why SVI starts badly.
-  \item \textbf{One game.} All results are for Deadlock; whether the problems above recur in other games is open.
-\end{itemize}
+
+The API does not report parties, so every player is treated as solo and the squad offsets, one of TrueSkill2's main
+additions, are untested here. The data covers two weeks from ten export files and is filtered to matches with at
+least one player with ten or more matches; most players are still seen only once, so most skills stay close to the
+prior, and the filter may favour more active players. The 416 test matches give standard errors of about
+$\pm 0.024$ in accuracy and $\pm 0.009$ in log-loss, so the differences in Table~\ref{tab:win} are within one to two
+standard errors. I fit once and predict the next 2.4 hours, whereas a rating system in production updates after every
+match. NUTS takes 2.7 hours on 3,735 matches and is limited by the 6\,GB of GPU memory, so the draws had to be thinned
+and a larger dataset would need a cluster. The kill and death weights have priors on a per-minute scale that are too
+wide for this data: drawing kills from the prior gives a 90\% range of 0 to 97 kills per match, against 1 to 13 in the
+data, which NUTS does not mind but which is part of why SVI starts badly. Finally, all results are for one game.
 
 % ===========================================================================
 \section{Conclusion}
@@ -498,7 +506,6 @@ are not balanced by a matchmaker.
 
 \newpage
 \appendix
-\setcounter{equation}{0}
 \setcounter{table}{0}
 
 % ===========================================================================

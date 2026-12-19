@@ -162,7 +162,7 @@ def evaluate(samples, train, test, rank=None, plot_dir=None, name="model"):
 
   if plot_dir is not None:
     os.makedirs(plot_dir, exist_ok=True)
-    fig, ax = plt.subplots(2, 1, figsize=(6, 7), sharex=True, gridspec_kw={"height_ratios": [3, 1]})
+    fig, ax = plt.subplots(1, 2, figsize=(11, 4))
     ok = [k for k in range(10) if (b == k).sum() >= 10]                     #bins with too few matches only add noise
     x = np.array([P_A[b == k].mean() for k in ok]); y = np.array([(outcome[b == k] == 0).mean() for k in ok]); n = np.array([(b == k).sum() for k in ok])
     ax[0].plot([0, 1], [0, 1], "k--", lw=1, label="perfect calibration")
@@ -170,9 +170,10 @@ def evaluate(samples, train, test, rank=None, plot_dir=None, name="model"):
     for xi, yi, ni in zip(x, y, n):
       ax[0].annotate(f"n={ni}", (xi, yi), textcoords="offset points", xytext=(6, -10), fontsize=8)
     ax[0].set_xlim(0.2, 0.8); ax[0].set_ylim(0.2, 0.8)
-    ax[0].set_ylabel("observed team 0 win rate"); ax[0].legend(loc="upper left"); ax[0].set_title("Win probability calibration (bins with 10+ matches)")
-    ax[1].hist(P_A, bins=40); ax[1].set_xlabel("predicted P(team 0 wins)"); ax[1].set_ylabel("matches")
-    fig.tight_layout(); fig.savefig(f"{plot_dir}/{name}_calibration.png", dpi=120); plt.close(fig)
+    ax[0].set_ylabel("observed team 0 win rate"); ax[0].legend(loc="upper left"); ax[0].set_title("Calibration (bins with 10+ matches)")
+    ax[0].set_xlabel("predicted P(team 0 wins)")
+    ax[1].hist(P_A, bins=40); ax[1].set_xlim(0.2, 0.8); ax[1].set_xlabel("predicted P(team 0 wins)"); ax[1].set_ylabel("matches"); ax[1].set_title("Predictions on test")
+    fig.tight_layout(); fig.savefig(f"{plot_dir}/{name}_calibration.png", dpi=150); plt.close(fig)
 
     fig, ax = plt.subplots(1, 3, figsize=(15, 4))
     ax[0].scatter(n_games, sd_skill, s=3, alpha=0.3); ax[0].set_xscale("log")
