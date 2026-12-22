@@ -4,7 +4,7 @@ import numpyro
 import numpyro.distributions as dist
 
 '''
-The full model is (written by Mukund Hari):
+The full model:
 
 p(s,theta | r, c) ∝ P(theta) * P(s|theta) * jnp.prod(integral(P(r_g|p_g, c_g, theta)*P(p_g|s, c_g, theta)dp_g)
 
