@@ -3,10 +3,12 @@ import jax.numpy as jnp
 import numpy as np
 import numpyro
 from numpyro import handlers
-from numpyro.infer import MCMC, NUTS, SVI
+from numpyro.infer import MCMC, NUTS, SVI, TraceMeanField_ELBO, Predictive, init_to_mean
+from numpyro.optim import Adam
+from numpyro.infer.autoguide import AutoLowRankMultivariateNormal
 from numpyro.distributions import Exponential
 from data.data_generator import validate_matches
-from model import trueskill2_model
+from model import trueskill2_model, theta
 
 '''
 #plate tells numpyro that teh statements inside of it all are (conditionally or not) 
@@ -32,7 +34,7 @@ Yes. If you need a draw of the same RV for every game, or for every game and pla
 class InferTrueSkill2():
   #settings for the fake data; simulate_matches fills self.matches and self.truth
   
-  def __init__(self, n_players, n_matches, team_size, match_length, lam, seed):
+  def __init__(self, n_players = None, n_matches = None, team_size = None, match_length = None, lam = None, seed = None):   #sim settings; leave out for real data
     self.n_players = n_players
     self.n_matches = n_matches
     self.team_size = team_size        #players per team
@@ -42,6 +44,7 @@ class InferTrueSkill2():
     self.matches = None               #validated matches (set by simulate_matches)
     self.truth = None                 #true theta, s_{i}_{k}, p_{g}_{i} (set by simulate_matches)
     self.mcmc = None                  #fitted MCMC (set by run_nuts)
+    self.data = None                  #the matches as model arrays, what run_nuts takes (set by simulate_matches)
 
   def simulate_matches(self):
     time = 0.0
@@ -122,60 +125,57 @@ class InferTrueSkill2():
     truth = {name: site["value"] for name, site in tr.items() if site["type"] == "sample" and not name.startswith(results)}
     self.matches = validate_matches(matches)
     self.truth = truth
+
+    #same results as arrays, for run_nuts: (G,N) per player, (G,) per match
+    self.data = {
+      "player": prev_players,
+      "team": team,
+      "timeplayed": timeplayed,
+      "squad_size": squad_size,
+      "kills": jnp.maximum(0.0, tr["kills"]["value"]),
+      "deaths": jnp.maximum(0.0, tr["deaths"]["value"]),
+      "quits": tr["quits"]["value"],
+      "time": time,
+      "L": jnp.full(len(matches), self.match_length),
+      "outcome": tr["outcomes"]["value"],
+    }
     return self.matches, self.truth
   
   #fits trueskill2_model to self.matches with NUTS; 2+ chains so r_hat is meaningful; sequential = no multi-device setup needed on CPU
-  def run_nuts(self, num_warmup = 500, step_size = 1.25, num_samples = 500, num_chains = 2, adapt_step_size = True, seed = 0):
+  def run_nuts(self, data, num_warmup = 500, step_size = 1.25, num_samples = 500, num_chains = 2, adapt_step_size = True, seed = 0, thinning = 3):
     self.mcmc = MCMC(NUTS(trueskill2_model, 
                           step_size = step_size, 
                           adapt_step_size = adapt_step_size,), 
                      num_warmup = num_warmup, 
                      num_samples = num_samples, 
                      num_chains = num_chains, 
+                     thinning = thinning,               #keep every thinning-th sample, so long runs fit in GPU memory
                      chain_method = "sequential")
     #diverging tells us if our mcmc run worked or not
     
     #New PRNG key (General JAX Rule)
-    self.prng_key = jax.random.key(seed)
+    self.mcmc_prng_key = jax.random.key(seed)
     
-
-    #build the model's arrays from self.matches (simulated or real data)
-    matches = self.matches
-    player, team, timeplayed, squad_size = [], [], [], []
-    kills, deaths, quits = [], [], []
-    time, L, outcome = [], [], []
-    for m in matches:
-      time.append(m["time"])
-      L.append(m["L"])
-      outcome.append(m["outcome"])
-      player.append([pl["player"] for pl in m["players"]])
-      team.append([pl["team"] for pl in m["players"]])
-      timeplayed.append([pl["timeplayed"] for pl in m["players"]])
-      squad_size.append([pl["squad_size"] for pl in m["players"]])
-      kills.append([pl["kills"] for pl in m["players"]])
-      deaths.append([pl["deaths"] for pl in m["players"]])
-      quits.append([pl["quits"] for pl in m["players"]])
-
     #(G,N) per player
     
     #values inside tensors can be jax tracers
     #shapes of tensors (zeros((N,)), numpyro.plate("name", N)) → Must be concrete Python ints known before tracing starts.
     #because player and squad_size get used as ordinary python ints, they must be NumPy (concrete), not jnp
-    player = np.asarray(player)
-    squad_size = np.asarray(squad_size)
-    team = jnp.asarray(team)
-    timeplayed = jnp.asarray(timeplayed)
-    kills = jnp.asarray(kills)
-    deaths = jnp.asarray(deaths)
-    quits = jnp.asarray(quits)
+    player = np.asarray(data['player'])
+    squad_size = np.asarray(data['squad_size'])
+    team = jnp.asarray(data['team'])
+    timeplayed = jnp.asarray(data['timeplayed'])
+    kills = jnp.asarray(data['kills'])
+    deaths = jnp.asarray(data['deaths'])
+    quits = jnp.asarray(data['quits'])
     
     #(G,) per match
-    time = jnp.asarray(time)
-    L = jnp.asarray(L)
-    outcome = jnp.asarray(outcome)
+    time = jnp.asarray(data['time'])
+    L = jnp.asarray(data['L'])
+    outcome = jnp.asarray(data['outcome'])
     
     squad_max = 6 #same as simulate_matches; the model raises it to the data's largest squad
-    self.mcmc.run(self.prng_key, 
+    self.mcmc.run(self.mcmc_prng_key, 
                   player, 
                   time, 
                   team, 
@@ -190,8 +190,59 @@ class InferTrueSkill2():
                   extra_fields = ("diverging",))
     return self.mcmc
   
-  def run_svi(self):
-    pass
+  def run_svi(self, data, num_steps = 25000, num_samples = 1000, lr = 0.01, seed = 23):
+    player = np.asarray(data['player'])
+    squad_size = np.asarray(data['squad_size'])
+    team = jnp.asarray(data['team'])
+    timeplayed = jnp.asarray(data['timeplayed'])
+    kills = jnp.asarray(data['kills'])
+    deaths = jnp.asarray(data['deaths'])
+    quits = jnp.asarray(data['quits'])
+    time = jnp.asarray(data['time'])
+    L = jnp.asarray(data['L'])
+    outcome = jnp.asarray(data['outcome'])
+    squad_max = 6
+    
+    self.svi_prng_key = jax.random.key(seed)
+    
+    self.guide = AutoLowRankMultivariateNormal(trueskill2_model, init_loc_fn = init_to_mean, init_scale = 0.1, rank = 10)
+    svi = SVI(trueskill2_model, guide = self.guide, optim = Adam(lr), loss = TraceMeanField_ELBO())
+    self.svi_results = svi.run(self.svi_prng_key,
+                              num_steps, 
+                              player, 
+                              time, 
+                              team, 
+                              L,
+                              timeplayed,
+                              kills,
+                              deaths,
+                              quits,
+                              squad_size,
+                              outcome,
+                              squad_max,
+                              )
+    self.svi_sampling_prng_key = jax.random.key(seed + 1)
+
+    predictive = Predictive(trueskill2_model,
+                            guide = self.guide,
+                            params = self.svi_results.params,
+                            num_samples = num_samples,
+                            return_sites = list(theta) + ["skill_init", "skill_next"])
+
+    self.svi_samples = predictive(self.svi_sampling_prng_key,
+                                  player,
+                                  time, 
+                                  team, 
+                                  L,
+                                  timeplayed,
+                                  kills,
+                                  deaths,
+                                  quits,
+                                  squad_size,
+                                  outcome,
+                                  squad_max,)
+    return self.svi_results, self.svi_samples
+    
   
   def divergence(self):
     divergence = self.mcmc.get_extra_fields()["diverging"]

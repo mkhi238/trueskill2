@@ -33,7 +33,7 @@ print(f"simulated {len(matches)} matches, {args.team_size}v{args.team_size}, {ar
       f"outcomes A/B/draw = {outcomes.count(0)}/{outcomes.count(1)}/{outcomes.count(2)}")
 
 start = time.time()
-mcmc = sim.run_nuts(num_warmup=args.warmup, num_samples=args.samples, num_chains=args.chains, seed=args.nuts_seed)
+mcmc = sim.run_nuts(sim.data, num_warmup=args.warmup, num_samples=args.samples, num_chains=args.chains, seed=args.nuts_seed)
 print(f"NUTS: {args.warmup} warmup + {args.samples} samples x {args.chains} chain(s) in {time.time() - start:.0f}s; "
       f"divergence %: {sim.divergence()}")
 
