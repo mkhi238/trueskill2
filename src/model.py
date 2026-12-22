@@ -50,7 +50,7 @@ P(p_g|s, c_g, theta) = jnp.prod(P(p_i|s, c_g, theta))
 #beta = 1.0                              #performance noise std
 m0 = 1.0                                #initial skill mean
 #v0 = 1.0                                #initial skill variance
-#squadOffset_1 = 0 (fixed, prepended in the model)
+#squadOffset_1 = 0
 
 #Sizes
 EXP_CAP = 200                           #experience capped at 200 matches
