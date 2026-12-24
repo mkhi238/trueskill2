@@ -26,8 +26,9 @@ a column vector when it has one index. O has shape (G,), one per match.
 a matrix when it has two. p, kills, deaths and quits have shape (G, N), one per match and player.
 That's all the plate does. It sets the shape: one plate gives a vector, two nested plates give a matrix.
 
-ok so its games by players, so this is used for RVs which are like we are drawing for multiple cases?
-Yes. If you need a draw of the same RV for every game, or for every game and player, that's a plate. Single draws, like each theta parameter, don't need one.
+its games x players, so this is used for RVs which are like we are drawing for multiple cases
+If you need a draw of the same RV for every game, or for every game and player, we need numpyro.plate
+Single draws, like each theta parameter, don't need one.
 
 '''
 
